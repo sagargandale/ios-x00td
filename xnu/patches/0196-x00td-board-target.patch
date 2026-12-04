@@ -158,7 +158,7 @@ index 0983c9d..2f31d8c 100644
  
  endif
  
-@@ -67,6 +67,7 @@ MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cort
+@@ -67,7 +67,8 @@ MACHINE_FLAGS_ARM64_SWEET = -DARM64_BOARD_CONFIG_SWEET                -mcpu=cort
  # santoni: Cortex-A53 is ARMv8.0 (no LSE atomics). Enforce -mcpu=cortex-a53 and -march=armv8-a+crypto
  MACHINE_FLAGS_ARM64_SANTONI = -DARM64_BOARD_CONFIG_SANTONI -DARM64_BOARD_CONFIG_SWEET -mcpu=cortex-a53 -march=armv8-a+crypto
  MACHINE_FLAGS_ARM64_LAVENDER = -DARM64_BOARD_CONFIG_LAVENDER -DARM64_BOARD_CONFIG_SWEET -DLAVENDER=1 -mcpu=cortex-a53 -march=armv8-a+crypto
