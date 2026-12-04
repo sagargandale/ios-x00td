@@ -7,10 +7,15 @@
  * SDM660) share the GICv3, timer, SDCC v5 and continuous-splash layout.  The
  * only shim-visible difference is the panel height (2160 vs 2340 pixels).
  *
- * Build with -DBOARD_WHYRED for whyred; the default stays lavender so the
- * existing host tests and lavender images are unchanged.
+ * Build with -DBOARD_WHYRED for whyred, -DBOARD_X00TD for Asus Zenfone Max
+ * Pro M1 (X00TD, SDM636); the default stays lavender so the existing host tests
+ * and lavender images are unchanged.
  */
-#if defined(BOARD_WHYRED)
+#if defined(BOARD_X00TD)
+#define BOARD_NAME	"x00td"
+#define BOARD_SOC	"SDM636"
+#define BOARD_PANEL_H	2160
+#elif defined(BOARD_WHYRED)
 #define BOARD_NAME	"whyred"
 #define BOARD_SOC	"SDM636"
 #define BOARD_PANEL_H	2160

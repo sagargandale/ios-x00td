@@ -28,10 +28,12 @@ MIN_KERNEL_BYTES = 1 << 20      # anything smaller is a stub, not an XNU kernel
 
 # qcom,msm-id and qcom,board-id (first cell of each pair) that the phone's ABL
 # matches against.  whyred: sdm636-mtp-whyred.dts has board-id 0x30008/0x10008;
-# lavender: sdm660-mtp-lavender.dts has 0x20008.
+# lavender: sdm660-mtp-lavender.dts has 0x20008;
+# x00td: Asus Zenfone Max Pro M1 (ZB601KL/ZB602KL) has msm-id 0x159, board-id 0x1000b.
 BOARDS = {
     "whyred": {"msm_id": 0x159, "board_ids": (0x30008, 0x10008), "model": "SDM 636"},
     "lavender": {"msm_id": 0x13D, "board_ids": (0x20008,), "model": "SDM 660"},
+    "x00td": {"msm_id": 0x159, "board_ids": (0x1000b,), "model": "SDM 636"},
 }
 
 

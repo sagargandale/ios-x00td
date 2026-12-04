@@ -1172,6 +1172,33 @@ grep -q -- '--reject sweetfbtest=1' .github/workflows/xnu.yml
 echo "ok   normal image has no log capture, log image keeps ring and dumps"
 echo "ok   the colour-bar probe is an off/on workflow input"
 
+echo "== X00TD: SDM636 Zenfone Max Pro M1 board target inherits WHYRED    =="
+P196="xnu/patches/0196-x00td-board-target.patch"
+python3 tools/check_patch.py "$P196" -q \
+	--added-contains 'makedefs/MakeInc.def:SUPPORTED_ARM64_MACHINE_CONFIGS = BCM2837 T6000 T8101 T8103 VMAPPLE SWEET SANTONI LAVENDER WHYRED X00TD' \
+	--added-contains 'makedefs/MakeInc.def:MACHINE_FLAGS_ARM64_X00TD = -DARM64_BOARD_CONFIG_X00TD -DARM64_BOARD_CONFIG_WHYRED -DARM64_BOARD_CONFIG_LAVENDER -DARM64_BOARD_CONFIG_SWEET -DX00TD=1' \
+	--added-contains 'makedefs/MakeInc.def:ifeq ($(filter SWEET SANTONI LAVENDER WHYRED X00TD,$(CURRENT_MACHINE_CONFIG)),)' \
+	--added-contains 'config/MASTER.arm64.x00td:machine' \
+	--added-contains 'config/MASTER.arm64.x00td:CONFIG_KERNEL_INTEGRITY' \
+	--added-contains 'config/MASTER.arm64.x00td:FILESYS_BASE =   [ devfs fdesc fifo mockfs sweet_hfs fs_compression' \
+	--added-contains 'config/MASTER.arm64.x00td:bindfs' \
+	--added-contains 'bsd/conf/Makefile.template:ifneq ($(filter SWEET SANTONI LAVENDER WHYRED X00TD,$(CURRENT_MACHINE_CONFIG)),)' \
+	--added-contains 'libkern/conf/Makefile.template:ifneq ($(filter SWEET SANTONI LAVENDER WHYRED X00TD,$(CURRENT_MACHINE_CONFIG)),)'
+grep -q 'MACHINE_CONFIG:-.*X00TD' xnu/patches/0019-stage-libpthread.sh
+grep -q 'MACHINE_CONFIG:-.*X00TD' xnu/patches/0020-stage-bearssl.sh
+grep -q 'MACHINE_CONFIG:-.*X00TD' xnu/patches/0026-stage-hfs.sh
+python3 - <<'PY'
+import sys
+sys.path.insert(0, 'tools')
+import mkadt, check_payload as cp
+x = mkadt.BOARDS['x00td']
+assert (x['panel_w'], x['panel_h']) == (1080, 2160), x
+assert x['soc'] == 'sdm636', x
+assert cp.BOARDS['x00td'] == {'msm_id': 0x159, 'board_ids': (0x1000b,), 'model': 'SDM 636'}
+PY
+python3 tools/check_payload.py --board x00td --dtb resources/x00td_dtb.bin
+echo "ok   0196 adds X00TD, enables libpthread/HFS/BearSSL, and verifies 1080x2160 ADT + DTB"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

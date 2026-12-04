@@ -3,7 +3,7 @@
 
 Only what the early boot path actually reads; MMIO addresses come from the
 lavender (Redmi Note 7, SDM660) and whyred (Redmi Note 5, SDM636) live FDTs.
-Usage:  mkadt.py OUT.adt [--board lavender|whyred] [--dump] [--qemu] [--native]
+Usage:  mkadt.py OUT.adt [--board lavender|whyred|x00td] [--dump] [--qemu] [--native]
 """
 import hashlib, os, struct, sys
 
@@ -28,18 +28,25 @@ FB = 0x9d400000
 # translation granule, GICv3 at 0x17a00000/0x17b00000, SDCC v5 at 0x0c0c4000.
 BOARDS = {
     'lavender': {
-        'name': 'lavender', 'soc': 'sdm660',
+        'name': 'lavender', 'vendor': 'xiaomi', 'soc': 'sdm660',
         'panel_w': 1080, 'panel_h': 2340,
         'cpu_hz': 2200000000,
         'ecid': 0x4c4156454e444552,          # 'LAVENDER', synthetic
         'manifest': b'lavender boot manifest',
     },
     'whyred': {
-        'name': 'whyred', 'soc': 'sdm636',
+        'name': 'whyred', 'vendor': 'xiaomi', 'soc': 'sdm636',
         'panel_w': 1080, 'panel_h': 2160,
         'cpu_hz': 1800000000,
         'ecid': 0x5748595245440001,          # 'WHYRED\0\1', synthetic
         'manifest': b'whyred boot manifest',
+    },
+    'x00td': {
+        'name': 'x00td', 'vendor': 'asus', 'soc': 'sdm636',
+        'panel_w': 1080, 'panel_h': 2160,
+        'cpu_hz': 1800000000,
+        'ecid': 0x5830305444000001,          # 'X00TD\0\0\1', synthetic
+        'manifest': b'x00td boot manifest',
     },
 }
 DEFAULT_BOARD = 'lavender'
@@ -210,7 +217,7 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD):
 
     return node('device-tree', [
         ph(),
-        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr('xiaomi,' + cfg['name']) + cstr('xiaomi,sweet') + cstr('qcom,' + cfg['soc']) + cstr('AppleARM')),
+        ('compatible', cstr('D22AP') + cstr('iPhone10,3') + cstr(cfg['vendor'] + ',' + cfg['name']) + cstr('xiaomi,sweet') + cstr('qcom,' + cfg['soc']) + cstr('AppleARM')),
         ('model', cstr('iPhone10,3')),
         ('target-type', cstr('D22')),
         ('target-sub-type', cstr('D22AP')),
@@ -226,7 +233,7 @@ if __name__ == '__main__':
     if '--board' in args:
         at = args.index('--board')
         if at + 1 >= len(args):
-            print("mkadt.py: --board needs lavender or whyred", file=sys.stderr)
+            print("mkadt.py: --board needs lavender, whyred, or x00td", file=sys.stderr)
             sys.exit(2)
         board = args[at + 1].lower()
         del args[at:at + 2]
@@ -235,7 +242,7 @@ if __name__ == '__main__':
               file=sys.stderr)
         sys.exit(2)
     if not args:
-        print("Usage: mkadt.py OUT.adt [--board lavender|whyred] [--dump] [--qemu] [--native]",
+        print("Usage: mkadt.py OUT.adt [--board lavender|whyred|x00td] [--dump] [--qemu] [--native]",
               file=sys.stderr)
         sys.exit(1)
     root = build(qemu='--qemu' in args, native='--native' in args, board=board)

@@ -10,8 +10,13 @@ on:
         description: RELEASE / DEVELOPMENT / DEBUG
         default: DEVELOPMENT
       machine_config:
-        description: xnu MACHINE_CONFIG (WHYRED or LAVENDER)
-        default: WHYRED
+        description: xnu MACHINE_CONFIG (X00TD, WHYRED, or LAVENDER)
+        type: choice
+        options:
+          - X00TD
+          - WHYRED
+          - LAVENDER
+        default: X00TD
       keep_going:
         description: make -k (collect all compile errors in one run)
         default: "true"
@@ -38,7 +43,7 @@ on:
           - "on"
         default: "off"
   push:
-    branches: [main, santoni, lavender, whyred]
+    branches: [main, santoni, lavender, whyred, x00td]
     paths:
       - "xnu/patches/**"
       - "resources/**"
@@ -54,7 +59,7 @@ env:
   DXB_SHA: 663906528d1cd5ea8fde7de6f16de73db9511549
   MACOS_VERSION: ${{ inputs.macos_version || '13.5' }}
   KERNEL_CONFIG: ${{ inputs.kernel_config || 'DEVELOPMENT' }}
-  MACHINE_CONFIG: ${{ inputs.machine_config || 'WHYRED' }}
+  MACHINE_CONFIG: ${{ inputs.machine_config || 'X00TD' }}
   # ccache: xnu is ~2000 compiles; a patch usually changes a few of them
   CCACHE_DIR: ${{ github.workspace }}/.ccache
   CCACHE_BASEDIR: ${{ github.workspace }}
@@ -157,7 +162,7 @@ jobs:
           if [ ! -f build.log ]; then
             echo "no build.log (build never started)"; exit 0
           fi
-          if grep -E 'Skipping patch .*(014[2345689]|015[0-9]|016[0-9]|017[0-9]|018[0-9])-' build.log; then
+          if grep -E 'Skipping patch .*(014[2345689]|015[0-9]|016[0-9]|017[0-9]|018[0-9]|019[0-9])-' build.log; then
             echo "::error::a critical patch was skipped by the build"
             exit 1
           fi
@@ -242,9 +247,15 @@ jobs:
           aarch64-linux-gnu-objcopy --version | head -1
           zopfli --version
 
+      - name: Select board
+        id: board
+        run: |
+          BOARD_LC=$(echo "$MACHINE_CONFIG" | tr '[:upper:]' '[:lower:]')
+          echo "lc=$BOARD_LC" >> "$GITHUB_OUTPUT"
+
       - name: Build the boot image
         env:
-          BOARD: whyred
+          BOARD: ${{ steps.board.outputs.lc }}
           CC: clang
           LD: ld.lld
           OBJCOPY: aarch64-linux-gnu-objcopy
@@ -259,9 +270,9 @@ jobs:
           # fast image and a diagnostic one from the same kernel.
         run: |
           set -euo pipefail
-          KERNEL=xnu/out/kernel.development.whyred
-          test -f "$KERNEL" || { echo "::error::no whyred kernel in the artifact"; ls -lR xnu/out; exit 1; }
-          test -f resources/whyred_dtb.bin || { echo "::error::resources/whyred_dtb.bin missing"; exit 1; }
+          KERNEL=xnu/out/kernel.development.$BOARD
+          test -f "$KERNEL" || { echo "::error::no $BOARD kernel in the artifact"; ls -lR xnu/out; exit 1; }
+          test -f "resources/${BOARD}_dtb.bin" || { echo "::error::resources/${BOARD}_dtb.bin missing"; exit 1; }
           (cd xnu/out && sha256sum -c SHA256SUMS)
 
           # Common switches. cs_enforcement_disable=1 is XNU's own switch
@@ -431,8 +442,8 @@ jobs:
           mkdir -p dist
           cp images/*.img dist/
           (cd dist && sha256sum *.img > SHA256SUMS)
-          cat > dist/FLASH.txt <<'EOF'
-          whyred (Redmi Note 5 / Note 5 Pro) iOS boot images
+          cat > dist/FLASH.txt <<EOF
+          ${{ steps.board.outputs.lc }} iOS boot images
           ==================================================
 
           Every image loads the same XNU kernel from the kernel artifact of
@@ -453,16 +464,12 @@ jobs:
           A manual "Run workflow" chooses which of the two to build
           (build_mode: both / normal / log). A push builds both.
 
-          Both draw four colour bars into the boot framebuffer once, early in
-          BSD init (sweetfbtest=1), so a lit panel proves MDSS still scans the
-          ABL splash out even while the console is on the UART.
-
-          Flash to the recovery partition (slot a on this phone):
+          Flash to the recovery partition:
 
               fastboot flash recovery shim-boot.img
               fastboot reboot recovery
 
-          Test without overwriting recovery:
+          Test without overwriting recovery (if ABL supports it):
 
               fastboot boot shim-boot.img
               fastboot boot shim-boot-log.img
@@ -476,7 +483,7 @@ jobs:
       - name: Summary
         run: |
           {
-            echo "### whyred boot image"
+            echo "### ${{ steps.board.outputs.lc }} boot image"
             echo
             echo "| file | size | sha256 |"
             echo "| --- | --- | --- |"
@@ -485,11 +492,11 @@ jobs:
               echo "| $(basename "$f") | $(stat -c%s "$f") B | $(sha256sum "$f" | cut -d' ' -f1) |"
             done
             echo
-            echo "Kernel zip: \`xnu-kernel\` artifact. Image zip: \`whyred-boot-img\` artifact."
+            echo "Kernel zip: \`xnu-kernel\` artifact. Image zip: \`${{ steps.board.outputs.lc }}-boot-img\` artifact."
           } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: whyred-boot-img
+          name: ${{ steps.board.outputs.lc }}-boot-img
           path: dist/
           if-no-files-found: error

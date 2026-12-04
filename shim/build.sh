@@ -6,9 +6,10 @@ set -euo pipefail
 
 BOARD="${BOARD:-whyred}"
 case "$BOARD" in
-	whyred|WHYRED)   BOARD_LC=whyred;  BOARD_DEFINE=-DBOARD_WHYRED ;;
+	whyred|WHYRED)     BOARD_LC=whyred;   BOARD_DEFINE=-DBOARD_WHYRED ;;
 	lavender|LAVENDER) BOARD_LC=lavender; BOARD_DEFINE=-DBOARD_LAVENDER ;;
-	*) echo "error: BOARD must be whyred or lavender (got '$BOARD')" >&2; exit 2 ;;
+	x00td|X00TD)       BOARD_LC=x00td;    BOARD_DEFINE=-DBOARD_X00TD ;;
+	*) echo "error: BOARD must be whyred, lavender, or x00td (got '$BOARD')" >&2; exit 2 ;;
 esac
 
 PAYLOAD="${1:-}"
