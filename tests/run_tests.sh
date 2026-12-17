@@ -1199,6 +1199,13 @@ PY
 python3 tools/check_payload.py --board x00td --dtb resources/x00td_dtb.bin
 echo "ok   0196 adds X00TD, enables libpthread/HFS/BearSSL, and verifies 1080x2160 ADT + DTB"
 
+echo "== X00TD ACL: 0199 drops config_ext_resolver from MASTER.arm64.x00td =="
+P199="xnu/patches/0199-x00td-no-ext-resolver.patch"
+python3 tools/check_patch.py "$P199" -q \
+	--added-contains 'config/MASTER.arm64.x00td:FILESYS_BASE =' \
+	--added-lacks 'config/MASTER.arm64.x00td:config_ext_resolver'
+echo "ok   0199 drops config_ext_resolver for X00TD ACL containers"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
