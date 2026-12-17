@@ -167,6 +167,7 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 #define SDHCI_INT_CC            0x00000001u
 #define SDHCI_INT_TC            0x00000002u
+#define SDHCI_INT_DMA_INT       0x00000008u
 #define SDHCI_INT_BWR           0x00000010u
 #define SDHCI_INT_BRR           0x00000020u
 #define SDHCI_INT_ERR           0x00008000u
@@ -379,9 +380,11 @@ struct santoni_gcc_rate {
 static const struct santoni_gcc_rate santoni_gcc_rates[] = {
 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
+	{ "50 MHz",  0x01u, 0xfeu, 0xfdu, 0x210fu },
 };
 #define SANTONI_GCC_RATE_400K   0
 #define SANTONI_GCC_RATE_25M    1
+#define SANTONI_GCC_RATE_50M    2
 
 /*
  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
@@ -505,11 +508,18 @@ hc_wr8(uint32_t off, uint8_t val)
  * after which the transfer never starts - no DATA_TIMEOUT, no DAT activity and
  * CMD_INHIBIT stays set, which is exactly the wedge every boot shows.
  */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define SDHCI_SDMA_BLKSZ_BOUNDARY 7
+#else
+#define SDHCI_SDMA_BLKSZ_BOUNDARY 0
+#endif
+
 static inline void
 sdhci_set_block(uint32_t count)
 {
 	hc_wr(SDHCI_BLOCK_SIZE,
-	    (count << 16) | SDHCI_MAKE_BLKSZ(0, SDHCI_BLOCK));
+	    (count << 16) | SDHCI_MAKE_BLKSZ(SDHCI_SDMA_BLKSZ_BOUNDARY,
+	    SDHCI_BLOCK));
 }
 
 /* Linux sdhci_msm_init(): keep the standard FIFO selected. */
@@ -717,6 +727,7 @@ sdhci_data_failure(const char *what, uint32_t st)
 static bool santoni_data_moved;
 static bool santoni_sdma_active;
 static uint32_t santoni_sdma_start;
+static uint32_t santoni_sdma_end;
 static bool santoni_pstate_buf_logged;
 static bool santoni_pstate_tc_logged;
 
@@ -801,6 +812,13 @@ sdhci_wait_transfer_complete(const char *what, bool all_bytes,
 			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
 			return 0;
 		}
+		if (st & SDHCI_INT_DMA_INT) {
+			uint32_t next_pa = hc_rd(SDHCI_SDMA_ADDR);
+			santoni_data_moved = true;
+			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_DMA_INT);
+			hc_wr(SDHCI_SDMA_ADDR, next_pa);
+			continue;
+		}
 		ps = hc_rd(SDHCI_PRESENT_STATE);
 		if (santoni_sdma_active &&
 		    hc_rd(SDHCI_SDMA_ADDR) != santoni_sdma_start) {
@@ -814,7 +832,9 @@ sdhci_wait_transfer_complete(const char *what, bool all_bytes,
 		 * still times out instead of looking successful.
 		 */
 		if (santoni_data_moved &&
-		    (all_bytes || !(ps & SDHCI_PSTATE_DATA_ACTIVE))) {
+		    (all_bytes || !(ps & SDHCI_PSTATE_DATA_ACTIVE)) &&
+		    (!santoni_sdma_active || santoni_sdma_end == 0 ||
+		     hc_rd(SDHCI_SDMA_ADDR) >= santoni_sdma_end)) {
 			if (!santoni_pstate_tc_logged) {
 				santoni_pstate_tc_logged = true;
 				printf("WHYRED SDHCI: %s: no TC in INT_STATUS "
@@ -1131,6 +1151,7 @@ sdhci_read_sdma(uint8_t index, uint32_t arg, uint32_t count, uint64_t pa)
 	santoni_data_moved = false;
 	santoni_sdma_active = true;
 	santoni_sdma_start = (uint32_t)pa;
+	santoni_sdma_end = (uint32_t)(pa + (uint64_t)count * SDHCI_BLOCK);
 	hc_wr(SDHCI_SDMA_ADDR, (uint32_t)pa);
 	sdhci_set_block(count);
 	error = sdhci_cmd(index, arg, tr_mode,
@@ -1138,13 +1159,15 @@ sdhci_read_sdma(uint8_t index, uint32_t arg, uint32_t count, uint64_t pa)
 	    SDHCI_CMD_DATA, &santoni_data_r1);
 	if (error) {
 		santoni_sdma_active = false;
+		santoni_sdma_end = 0;
 		sdhci_recover(index == 18);
 		return error;
 	}
-	/* SDMA: only the engine's own state proves the burst landed. */
+	/* SDMA: wait for TC or full byte count + idle data engine. */
 	error = sdhci_wait_transfer_complete("SDMA block", false,
 	    index == 18);
 	santoni_sdma_active = false;
+	santoni_sdma_end = 0;
 	if (error) {
 		sdhci_recover(index == 18);
 		return error;
@@ -1507,6 +1530,7 @@ sdhci_write_pio(uint32_t lba, uint32_t count, const void *buf)
 	}
 	santoni_data_moved = false;
 	santoni_sdma_active = false;
+	santoni_sdma_end = 0;
 	sdhci_set_block(count);
 
 	if (index == 25) {
@@ -2138,7 +2162,7 @@ sdhci_take_over(void)
 	 * Name the build in the log. Matching a boot log to a patch by
 	 * guessing from its messages has already cost flash cycles.
 	 */
-	printf("WHYRED SDHCI: driver 0198 (root \"%s\", writes %s; boot "
+	printf("WHYRED SDHCI: driver 0200 (root \"%s\", writes %s; boot "
 	    "args decide whether the HFS+ root comes from eMMC)\n",
 	    se.part, se.writable ? "enabled" : "read-only");
 
@@ -3260,10 +3284,30 @@ sdhci_enumerate_card(void)
 		return error;
 	}
 
-	se.enumerated = true;
-	printf("WHYRED SDHCI: enumeration complete: 25 MHz, %u-bit, "
-	    "high-speed (HOST_CONTROL 0x%02x)\n", bus_width,
-	    hc_rd8(SDHCI_HOST_CONTROL));
+	{
+		const char *rate_str = "25 MHz";
+
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]) == 0) {
+			sdhci_clock_output();
+			sdhci_ext_csd_clear();
+			if (sdhci_read_sdma(8, 0, 1, se.dma_pa + DMA_BOUNCE) == 0 &&
+			    (dma_sync(SDHCI_BLOCK, TRUE),
+			     sdhci_ext_csd_check(bus_width, "50 MHz SDMA"))) {
+				rate_str = "50 MHz";
+			} else {
+				printf("WHYRED SDHCI: 50 MHz verify failed; falling back to 25 MHz\n");
+				(void)sdhci_gcc_set_apps(
+				    &santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
+				sdhci_clock_output();
+			}
+		}
+#endif
+		se.enumerated = true;
+		printf("WHYRED SDHCI: enumeration complete: %s, %u-bit, "
+		    "high-speed (HOST_CONTROL 0x%02x)\n", rate_str, bus_width,
+		    hc_rd8(SDHCI_HOST_CONTROL));
+	}
 	return 0;
 }
 
@@ -3555,6 +3599,38 @@ santoni_sdhci_read_blocks(uint64_t lba, uint32_t count, void *buf)
 		    se.sec_count);
 		return EINVAL;
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	{
+		static bool sdma_disabled;
+		static bool sdma_logged;
+		uint64_t pa = se.dma_pa + DMA_BOUNCE;
+		uint64_t bytes = (uint64_t)count * SDHCI_BLOCK;
+
+		if (!sdma_disabled && buf == (void *)(se.dma + DMA_BOUNCE) &&
+		    bytes <= (512u << 10) &&
+		    ((pa + bytes - 1) >> 19) == (pa >> 19)) {
+			uint8_t idx = (count == 1) ? 17 : 18;
+
+			dma_sync((uint32_t)bytes, TRUE);
+			error = sdhci_read_sdma(idx, (uint32_t)lba, count, pa);
+			if (!error) {
+				dma_sync((uint32_t)bytes, TRUE);
+				if (!sdma_logged) {
+					sdma_logged = true;
+					printf("WHYRED SDHCI: block reads active via SDMA "
+					    "(count %u at 0x%llx)\n", count,
+					    (unsigned long long)lba);
+				}
+				return 0;
+			}
+			printf("WHYRED SDHCI: block SDMA read failed (%d, lba 0x%llx "
+			    "count %u); falling back to PIO\n", error,
+			    (unsigned long long)lba, count);
+			sdma_disabled = true;
+			dma_sync((uint32_t)bytes, TRUE);
+		}
+	}
+#endif
 	for (int attempt = 1;; attempt++) {
 		error = sdhci_read_pio(count == 1 ? 17 : 18, (uint32_t)lba,
 		    count, buf);
@@ -4259,9 +4335,18 @@ santoni_sdhci_init(void)
 		printf("WHYRED SDHCI: no mapping for GCC sdcc1_apps\n");
 		return ENXIO;
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, (1u << 19) - 1, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS &&
+	    kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
+	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
+	    KERN_SUCCESS) {
+#else
 	if (kmem_alloc_contig(kernel_map, &se.dma, BOUNCE_SIZE, PAGE_MASK, 0, 0,
 	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) !=
 	    KERN_SUCCESS) {
+#endif
 		printf("WHYRED SDHCI: no contiguous bounce buffer\n");
 		return ENOMEM;
 	}
