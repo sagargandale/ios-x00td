@@ -1,0 +1,196 @@
+diff --git a/bsd/dev/santoni_touch.c b/bsd/dev/santoni_touch.c
+index 63f3cb4..67c8584 100644
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -638,9 +638,13 @@ dsx_dump(const char *what, uint16_t reg, const uint8_t *b, int len)
+ 
+ struct dsx_funcs {
+ 	uint16_t f01_query;
++	uint16_t f01_data;
+ 	uint16_t f12_query;
+ 	uint16_t f12_ctrl;
+ 	uint16_t f12_data;
++	uint16_t f12_ctrl8;
++	uint16_t f12_ctrl28;
++	uint16_t f12_data1;
+ 	int found_f01;
+ 	int found_f12;
+ 	int entries;
+@@ -649,6 +653,19 @@ struct dsx_funcs {
+ 	uint16_t max_y;
+ };
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static int
++dsx_popcnt8(uint8_t v)
++{
++	int c = 0;
++	while (v) {
++		c += (v & 1);
++		v >>= 1;
++	}
++	return c;
++}
++#endif
++
+ /*
+  * Read-only identification. No control register is written, so a wrong
+  * address cannot wedge the controller: the page table, the F01 query block
+@@ -684,9 +701,13 @@ dsx_identify(struct dsx_funcs *f)
+ 	uint16_t addr;
+ 
+ 	f->f01_query = 0;
++	f->f01_data = 0;
+ 	f->f12_query = 0;
+ 	f->f12_ctrl = 0;
+ 	f->f12_data = 0;
++	f->f12_ctrl8 = 0;
++	f->f12_ctrl28 = 0;
++	f->f12_data1 = 0;
+ 	f->found_f01 = 0;
+ 	f->found_f12 = 0;
+ 	f->entries = 0;
+@@ -713,6 +734,7 @@ dsx_identify(struct dsx_funcs *f)
+ 		    b[3], b[4] & 0x07);
+ 		if (fn == 0x01 && !f->found_f01) {
+ 			f->f01_query = b[0];
++			f->f01_data = b[3];
+ 			f->found_f01 = 1;
+ 		} else if (fn == 0x12 && !f->found_f12) {
+ 			f->f12_query = b[0];
+@@ -770,6 +792,68 @@ dsx_identify(struct dsx_funcs *f)
+ 	    "%02x%02x%02x\n", b[0], DSX_PRODUCT_ID_SIZE,
+ 	    &b[DSX_PRODUCT_ID_OFFSET], b[18], b[19], b[20]);
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (f->found_f12) {
++		uint8_t sz5 = 0, sz8 = 0, q5[9], q8[5], c8[4], f01d[2];
++		int c8_off = 0, c28_off = 0, has_c8 = 0, has_c28 = 0, d1_off = 0;
++
++		memset(q5, 0, sizeof(q5));
++		memset(q8, 0, sizeof(q8));
++		if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 4), &sz5, 1) == 0 &&
++		    sz5 > 0) {
++			if (sz5 > sizeof(q5))
++				sz5 = sizeof(q5);
++			if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 5), q5, sz5) == 0) {
++				dsx_dump("f12_q5", (uint16_t)(f->f12_query + 5), q5, sz5);
++				if (sz5 >= 2) {
++					c8_off = dsx_popcnt8(q5[1]);
++					has_c8 = (sz5 >= 3) && (q5[2] & 0x01);
++					c28_off = c8_off;
++					if (sz5 >= 3)
++						c28_off += dsx_popcnt8(q5[2]);
++					if (sz5 >= 4)
++						c28_off += dsx_popcnt8(q5[3]);
++					if (sz5 >= 5) {
++						c28_off += dsx_popcnt8(q5[4] & 0x0f);
++						has_c28 = (q5[4] & 0x10) != 0;
++					}
++				}
++			}
++		}
++		if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 7), &sz8, 1) == 0 &&
++		    sz8 > 0) {
++			if (sz8 > sizeof(q8))
++				sz8 = sizeof(q8);
++			if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 8), q8, sz8) == 0) {
++				dsx_dump("f12_q8", (uint16_t)(f->f12_query + 8), q8, sz8);
++				if (sz8 >= 2)
++					d1_off = q8[1] & 0x01;
++			}
++		}
++		f->f12_data1 = (uint16_t)(f->f12_data + d1_off);
++		if (has_c8) {
++			f->f12_ctrl8 = (uint16_t)(f->f12_ctrl + c8_off);
++			if (dsx_read(DSX_ADDR, f->f12_ctrl8, c8, sizeof(c8)) == 0) {
++				f->max_x = (uint16_t)((c8[1] << 8) | c8[0]);
++				f->max_y = (uint16_t)((c8[3] << 8) | c8[2]);
++			}
++		}
++		if (!f->max_x || !f->max_y) {
++			f->max_x = 1079;
++			f->max_y = 2159;
++		}
++		if (has_c28) {
++			f->f12_ctrl28 = (uint16_t)(f->f12_ctrl + c28_off);
++		}
++		f->num_fingers = 5;
++		if (f->found_f01 && dsx_read(DSX_ADDR, f->f01_data, f01d, 2) == 0) {
++			printf("X00TD TOUCH: f01 data [0x%04x]=%02x intr=%02x\n",
++			    f->f01_data, f01d[0], f01d[1]);
++		}
++		printf("X00TD TOUCH: f12 max_x %u max_y %u ctrl8 0x%04x ctrl28 0x%04x data1 0x%04x (d0=%d)\n",
++		    f->max_x, f->max_y, f->f12_ctrl8, f->f12_ctrl28, f->f12_data1, d1_off);
++	}
++#else
+ 	if (f->found_f12) {
+ 		if (dsx_read(DSX_ADDR, f->f12_query, b, 12) == 0) {
+ 			dsx_dump("f12q", f->f12_query, b, 12);
+@@ -782,6 +866,7 @@ dsx_identify(struct dsx_funcs *f)
+ 		printf("WHYRED TOUCH: dsx f12 ctrl 0x%04x data 0x%04x\n",
+ 		    f->f12_ctrl, f->f12_data);
+ 	}
++#endif
+ }
+ 
+ /* Painted band across the top of the panel; defined with panel_report below. */
+@@ -863,24 +948,35 @@ x00td_touch_thread(__unused void *arg, __unused wait_result_t wr)
+ 	uint8_t b[8];
+ 	uint16_t max_x = x00td_dsx.max_x ? x00td_dsx.max_x : 1079;
+ 	uint16_t max_y = x00td_dsx.max_y ? x00td_dsx.max_y : 2159;
+-	int was_down = 0, down_logs = 0;
++	uint16_t data_reg = x00td_dsx.f12_data1 ? x00td_dsx.f12_data1 :
++	    x00td_dsx.f12_data;
++	int was_down = 0, down_logs = 0, pkt_logs = 0;
+ 	unsigned ticks = 0, errs = 0;
+ 
+-	if (dsx_write(DSX_ADDR, x00td_dsx.f12_ctrl, 0x00) == 0) {
+-		printf("X00TD TOUCH: F12 active mode enabled (ctrl 0x%04x = 0)\n",
+-		    x00td_dsx.f12_ctrl);
+-	} else {
+-		printf("X00TD TOUCH: F12 ctrl write FAILED at 0x%04x\n",
+-		    x00td_dsx.f12_ctrl);
++	if (x00td_dsx.f12_ctrl28) {
++		uint8_t rpt = 0;
++
++		(void)dsx_read(DSX_ADDR, x00td_dsx.f12_ctrl28, &rpt, 1);
++		if (dsx_write(DSX_ADDR, x00td_dsx.f12_ctrl28, (uint8_t)(rpt | 0x1f)) == 0) {
++			printf("X00TD TOUCH: F12 reporting enabled (ctrl28 0x%04x: 0x%02x -> 0x%02x)\n",
++			    x00td_dsx.f12_ctrl28, rpt, (uint8_t)(rpt | 0x1f));
++		} else {
++			printf("X00TD TOUCH: F12 ctrl28 write FAILED at 0x%04x\n",
++			    x00td_dsx.f12_ctrl28);
++		}
+ 	}
+ 	x00td_touch_wait(20);
+-	printf("X00TD TOUCH: polling thread started (data 0x%04x max %u/%u)\n",
+-	    x00td_dsx.f12_data, max_x, max_y);
++	printf("X00TD TOUCH: polling thread started (data1 0x%04x max %u/%u)\n",
++	    data_reg, max_x, max_y);
+ 	for (;;) {
+ 		int irq_low = touch_irq_ready && !pin_read(&touch_irq);
+ 
+-		if (irq_low || was_down || (ticks++ % 16u) == 0) {
+-			if (dsx_read(DSX_ADDR, x00td_dsx.f12_data, b, sizeof(b)) != 0) {
++		if (irq_low || was_down || (ticks++ % 4u) == 0) {
++			if (irq_low && x00td_dsx.found_f01) {
++				uint8_t st_dummy[2];
++				(void)dsx_read(DSX_ADDR, x00td_dsx.f01_data, st_dummy, 2);
++			}
++			if (dsx_read(DSX_ADDR, data_reg, b, sizeof(b)) != 0) {
+ 				if ((errs++ % 50u) == 0) {
+ 					printf("X00TD TOUCH: F12 read error (#%u)\n", errs);
+ 				}
+@@ -893,6 +989,11 @@ x00td_touch_thread(__unused void *arg, __unused wait_result_t wr)
+ 				continue;
+ 			}
+ 			errs = 0;
++			if (b[0] != 0x00 && pkt_logs < 6) {
++				pkt_logs++;
++				printf("X00TD TOUCH: pkt %02x %02x %02x %02x %02x %02x %02x %02x\n",
++				    b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++			}
+ 			if (b[0] >= 0x01 && b[0] <= 0x06) {
+ 				uint16_t x_raw = (uint16_t)((b[2] << 8) | b[1]);
+ 				uint16_t y_raw = (uint16_t)((b[4] << 8) | b[3]);

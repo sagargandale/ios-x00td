@@ -1221,6 +1221,14 @@ python3 tools/check_patch.py "$P201" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:sweet_hid_touch(0, 1, (int)x_hid, (int)y_hid)'
 echo "ok   0201 adds X00TD GPIO 14/15 DSX 0x70 polling thread wired to SweetHIDTouch"
 
+echo "== X00TD F12: 0202 parses query5/query8, ctrl8 max_x/y, and data1 offset =="
+P202="xnu/patches/0202-x00td-touch-f12-real.patch"
+python3 tools/check_patch.py "$P202" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:f12_ctrl8' \
+	--added-contains 'bsd/dev/santoni_touch.c:f12_ctrl28' \
+	--added-contains 'bsd/dev/santoni_touch.c:f12_data1'
+echo "ok   0202 parses real F12 query5/query8 offsets on X00TD"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
