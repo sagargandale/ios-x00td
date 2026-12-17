@@ -65,6 +65,9 @@ static void santoni_fb_test(void);
 #if defined(ARM64_BOARD_CONFIG_WHYRED)
 extern int santoni_touch_probe(void);
 #endif
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+extern void sweet_sample_start(void);
+#endif
 
 extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
@@ -4316,6 +4319,9 @@ santoni_sdhci_init(void)
 #if defined(ARM64_BOARD_CONFIG_WHYRED)
 	/* Boot-arg sweetouchi2c=1: does the touch controller answer at all? */
 	santoni_touch_probe();
+#endif
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	sweet_sample_start();
 #endif
 	return 0;
 }
