@@ -1237,6 +1237,14 @@ python3 tools/check_patch.py "$P203" -q \
 	--added-contains 'bsd/dev/sweet_cpufreq.c:X00TD CPUFREQ'
 echo "ok   0203 optimizes X00TD PIO wait/log cadence and probes OSM CPU clocks"
 
+echo "== X00TD ADMA2: 0204 adds 64-bit ADMA2 reads with PIO self-test fallback =="
+P204="xnu/patches/0204-x00td-adma2-and-cpufreq-probe.patch"
+python3 tools/check_patch.py "$P204" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:x00td_read_adma2' \
+	--added-contains 'bsd/dev/santoni_sdhci.c:SDHCI_CTRL_ADMA64' \
+	--added-contains 'bsd/dev/sweet_cpufreq.c:0x17816000u'
+echo "ok   0204 enables verified ADMA2 reads on X00TD with PIO fallback"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
