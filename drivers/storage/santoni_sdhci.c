@@ -735,6 +735,27 @@ sdhci_wait_data(uint32_t bit, const char *what)
 	    SDHCI_PSTATE_BUF_RD_READY : SDHCI_PSTATE_BUF_WR_READY;
 	uint64_t deadline;
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	for (uint32_t spin = 0; spin < 4096; spin++) {
+		if (spin == 0 || (spin & 63u) == 0) {
+			uint32_t st = hc_rd(SDHCI_INT_STATUS);
+			if (st & SDHCI_INT_ERR) {
+				sdhci_data_failure(what, st);
+				hc_wr(SDHCI_INT_STATUS, st);
+				return EIO;
+			}
+			if (st & bit) {
+				hc_wr(SDHCI_INT_STATUS, bit);
+				santoni_data_moved = true;
+				return 0;
+			}
+		}
+		if (hc_rd(SDHCI_PRESENT_STATE) & ps_bit) {
+			santoni_data_moved = true;
+			return 0;
+		}
+	}
+#endif
 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
 	deadline += mach_absolute_time();
 	for (;;) {
@@ -789,6 +810,30 @@ sdhci_wait_transfer_complete(const char *what, bool all_bytes,
 	uint64_t deadline;
 	uint32_t ps;
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	for (uint32_t spin = 0; spin < 4096; spin++) {
+		if (spin == 0 || (spin & 63u) == 0) {
+			uint32_t st = hc_rd(SDHCI_INT_STATUS);
+			if (st & SDHCI_INT_ERR) {
+				sdhci_data_failure(what, st);
+				hc_wr(SDHCI_INT_STATUS, st);
+				return EIO;
+			}
+			if (st & SDHCI_INT_TC) {
+				hc_wr(SDHCI_INT_STATUS, SDHCI_INT_TC);
+				return 0;
+			}
+		}
+		ps = hc_rd(SDHCI_PRESENT_STATE);
+		if (santoni_data_moved &&
+		    (all_bytes || !(ps & SDHCI_PSTATE_DATA_ACTIVE))) {
+			if (open_ended ||
+			    !(ps & (SDHCI_PSTATE_DATA_ACTIVE | SDHCI_DATA_INHIBIT))) {
+				return 0;
+			}
+		}
+	}
+#endif
 	nanoseconds_to_absolutetime(DATA_TIMEOUT_NS, &deadline);
 	deadline += mach_absolute_time();
 	for (;;) {
@@ -1071,6 +1116,22 @@ sdhci_read_pio_once(uint8_t index, uint32_t arg, uint32_t count, void *buf)
 	 * reliably (it does not on this core). Per-word waiting costs a few
 	 * microseconds at 400 kHz and is what the SDHCI spec describes.
 	 */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	for (uint32_t b = 0; b < count; b++) {
+		error = sdhci_wait_data(SDHCI_INT_BRR, tag);
+		if (error) {
+			sdhci_recover(index == 18);
+			return error;
+		}
+		for (uint32_t i = 0; i < SDHCI_BLOCK / 4; i++) {
+			uint32_t v = hc_rd(SDHCI_BUFFER);
+			dst[b * (SDHCI_BLOCK / 4) + i] = v;
+			if (v == 0) {
+				zero++;
+			}
+		}
+	}
+#else
 	for (uint32_t w = 0; w < count * (SDHCI_BLOCK / 4); w++) {
 		error = sdhci_wait_data(SDHCI_INT_BRR, tag);
 		if (error) {
@@ -1082,6 +1143,7 @@ sdhci_read_pio_once(uint8_t index, uint32_t arg, uint32_t count, void *buf)
 			zero++;
 		}
 	}
+#endif
 	/*
 	 * An all-zero EXT_CSD is impossible: byte 192 is the card's own
 	 * revision, 1..8. The 0156 boot read 128 zero words here and kept the
@@ -2140,7 +2202,7 @@ sdhci_take_over(void)
 	 * Name the build in the log. Matching a boot log to a patch by
 	 * guessing from its messages has already cost flash cycles.
 	 */
-	printf("WHYRED SDHCI: driver 0200 (root \"%s\", writes %s; boot "
+	printf("WHYRED SDHCI: driver 0203 (root \"%s\", writes %s; boot "
 	    "args decide whether the HFS+ root comes from eMMC)\n",
 	    se.part, se.writable ? "enabled" : "read-only");
 
@@ -3562,10 +3624,39 @@ sdhci_verify_highspeed_bus(uint32_t expected_sec_count)
 #define SANTONI_IO_RETRIES        3
 #define SANTONI_IO_RETRY_DELAY_US 2000
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static _Atomic uint64_t x00td_rd_calls;
+static _Atomic uint64_t x00td_rd_blks;
+static _Atomic uint64_t x00td_rd_ns;
+
+static void
+x00td_sdhci_print_stats(void)
+{
+	uint64_t calls = os_atomic_load(&x00td_rd_calls, relaxed);
+	uint64_t blks = os_atomic_load(&x00td_rd_blks, relaxed);
+	uint64_t io_ns = os_atomic_load(&x00td_rd_ns, relaxed);
+	uint64_t io_ms = io_ns / 1000000ull;
+	uint64_t up_ns = 0;
+	uint64_t kib = blks / 2ull;
+	uint64_t kbps = io_ms ? (kib * 1000ull) / io_ms : 0;
+
+	absolutetime_to_nanoseconds(mach_absolute_time(), &up_ns);
+	printf("WHYRED SDHCI STATS (+%llu s): reads=%llu blks=%llu (%llu MiB) "
+	    "io_ms=%llu (%llu KiB/s)\n",
+	    (unsigned long long)(up_ns / NSEC_PER_SEC),
+	    (unsigned long long)calls, (unsigned long long)blks,
+	    (unsigned long long)(blks >> 11), (unsigned long long)io_ms,
+	    (unsigned long long)kbps);
+}
+#endif
+
 static int
 santoni_sdhci_read_blocks(uint64_t lba, uint32_t count, void *buf)
 {
 	static bool retry_logged;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	uint64_t t0 = mach_absolute_time();
+#endif
 	int error;
 
 	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK || lba > UINT32_MAX) {
@@ -3593,6 +3684,15 @@ santoni_sdhci_read_blocks(uint64_t lba, uint32_t count, void *buf)
 		}
 		delay(SANTONI_IO_RETRY_DELAY_US);
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	if (!error) {
+		uint64_t dt_ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dt_ns);
+		os_atomic_add(&x00td_rd_calls, 1ull, relaxed);
+		os_atomic_add(&x00td_rd_blks, (uint64_t)count, relaxed);
+		os_atomic_add(&x00td_rd_ns, dt_ns, relaxed);
+	}
+#endif
 	return error;
 }
 
@@ -4560,7 +4660,15 @@ santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
 		    "still written\n", herr);
 	}
 	for (;;) {
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		static uint32_t stats_tick;
+		(void)tsleep(&santoni_log_chan, PZERO, "santonilog", 10 * hz);
+		if ((stats_tick++ % 3u) == 0) {
+			x00td_sdhci_print_stats();
+		}
+#else
 		(void)tsleep(&santoni_log_chan, PZERO, "santonilog", hz);
+#endif
 
 		uint64_t total = os_atomic_load(&santoni_log_total, relaxed);
 		if (total == flushed) {

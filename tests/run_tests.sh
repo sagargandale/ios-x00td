@@ -1229,6 +1229,14 @@ python3 tools/check_patch.py "$P202" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:f12_data1'
 echo "ok   0202 parses real F12 query5/query8 offsets on X00TD"
 
+echo "== X00TD fast boot: 0203 uses per-block PIO wait, tight spin, 10s log flush, OSM clock probe =="
+P203="xnu/patches/0203-x00td-fast-boot.patch"
+python3 tools/check_patch.py "$P203" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:WHYRED SDHCI STATS' \
+	--added-contains 'bsd/dev/santoni_sdhci.c:10 * hz' \
+	--added-contains 'bsd/dev/sweet_cpufreq.c:X00TD CPUFREQ'
+echo "ok   0203 optimizes X00TD PIO wait/log cadence and probes OSM CPU clocks"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
