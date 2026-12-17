@@ -1505,6 +1505,8 @@ sdhci_write_pio(uint32_t lba, uint32_t count, const void *buf)
 	if (count == 0 || count > BOUNCE_SIZE / SDHCI_BLOCK) {
 		return EINVAL;
 	}
+	santoni_data_moved = false;
+	santoni_sdma_active = false;
 	sdhci_set_block(count);
 
 	if (index == 25) {
@@ -1532,7 +1534,19 @@ sdhci_write_pio(uint32_t lba, uint32_t count, const void *buf)
 			hc_wr(SDHCI_BUFFER, src[b * (SDHCI_BLOCK / 4) + i]);
 		}
 	}
-	error = sdhci_wait_transfer_complete(tag, true, index == 25);
+	/*
+	 * On writes, filling SDHCI_BUFFER does not mean the eMMC finished
+	 * shifting data, running AUTO_CMD12, or clearing DAT0 busy. Passing
+	 * all_bytes=false forces sdhci_wait_transfer_complete() to wait for
+	 * INT_TC or !DATA_ACTIVE, then poll inhibits until the card is ready.
+	 */
+	error = sdhci_wait_transfer_complete(tag, false, index == 25);
+	if (error) {
+		sdhci_recover(index == 25);
+		return error;
+	}
+	error = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT |
+	    SDHCI_PSTATE_DATA_ACTIVE, DATA_TIMEOUT_NS);
 	if (error) {
 		sdhci_recover(index == 25);
 		return error;
@@ -2124,7 +2138,7 @@ sdhci_take_over(void)
 	 * Name the build in the log. Matching a boot log to a patch by
 	 * guessing from its messages has already cost flash cycles.
 	 */
-	printf("WHYRED SDHCI: driver 0184 (root \"%s\", writes %s; boot "
+	printf("WHYRED SDHCI: driver 0198 (root \"%s\", writes %s; boot "
 	    "args decide whether the HFS+ root comes from eMMC)\n",
 	    se.part, se.writable ? "enabled" : "read-only");
 
@@ -3816,7 +3830,13 @@ santoni_sdhci_write_log_blocks(uint64_t lba, uint32_t count, const void *buf)
 	 * in flight. The ring is read here, under the same lock as the PIO.
 	 */
 	lck_mtx_lock(&santoni_sdhci_lock);
-	error = sdhci_write_pio((uint32_t)lba, count, buf);
+	for (int attempt = 1;; attempt++) {
+		error = sdhci_write_pio((uint32_t)lba, count, buf);
+		if (!error || attempt >= SANTONI_IO_RETRIES) {
+			break;
+		}
+		delay(SANTONI_IO_RETRY_DELAY_US);
+	}
 	lck_mtx_unlock(&santoni_sdhci_lock);
 	return error;
 }
