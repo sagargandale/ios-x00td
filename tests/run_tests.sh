@@ -1206,13 +1206,12 @@ python3 tools/check_patch.py "$P199" -q \
 	--added-lacks 'config/MASTER.arm64.x00td:config_ext_resolver'
 echo "ok   0199 drops config_ext_resolver for X00TD ACL containers"
 
-echo "== X00TD SDHCI speed: 0200 adds 50 MHz and SDMA reads with PIO fallback =="
-P200="xnu/patches/0200-x00td-sdhci-50mhz-sdma.patch"
+echo "== X00TD SDHCI speed: 0200 enables 50 MHz High-Speed PIO on X00TD =="
+P200="xnu/patches/0200-x00td-sdhci-50mhz-pio.patch"
 python3 tools/check_patch.py "$P200" -q \
 	--added-contains 'bsd/dev/santoni_sdhci.c:SANTONI_GCC_RATE_50M' \
-	--added-contains 'bsd/dev/santoni_sdhci.c:SDHCI_INT_DMA_INT' \
-	--added-contains 'bsd/dev/santoni_sdhci.c:sdhci_read_sdma(idx, (uint32_t)lba, count, pa)'
-echo "ok   0200 enables 50 MHz HS and SDMA reads on X00TD with PIO fallback"
+	--added-contains 'bsd/dev/santoni_sdhci.c:50 MHz PIO'
+echo "ok   0200 enables 50 MHz High-Speed PIO on X00TD with 25 MHz fallback"
 
 echo "== X00TD touch: 0201 wires Synaptics DSX 0x70 on GPIO 14/15 NORTH to HID =="
 P201="xnu/patches/0201-x00td-touch-hid.patch"

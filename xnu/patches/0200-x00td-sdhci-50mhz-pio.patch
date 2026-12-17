@@ -1,0 +1,60 @@
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index a3fa565..1a0799f 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -379,9 +379,11 @@ struct santoni_gcc_rate {
+ static const struct santoni_gcc_rate santoni_gcc_rates[] = {
+ 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
+ 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
++	{ "50 MHz",  0x01u, 0xfeu, 0xfdu, 0x210fu },
+ };
+ #define SANTONI_GCC_RATE_400K   0
+ #define SANTONI_GCC_RATE_25M    1
++#define SANTONI_GCC_RATE_50M    2
+ 
+ /*
+  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
+@@ -2138,7 +2140,7 @@ sdhci_take_over(void)
+ 	 * Name the build in the log. Matching a boot log to a patch by
+ 	 * guessing from its messages has already cost flash cycles.
+ 	 */
+-	printf("WHYRED SDHCI: driver 0198 (root \"%s\", writes %s; boot "
++	printf("WHYRED SDHCI: driver 0200 (root \"%s\", writes %s; boot "
+ 	    "args decide whether the HFS+ root comes from eMMC)\n",
+ 	    se.part, se.writable ? "enabled" : "read-only");
+ 
+@@ -3260,10 +3262,30 @@ sdhci_enumerate_card(void)
+ 		return error;
+ 	}
+ 
+-	se.enumerated = true;
+-	printf("WHYRED SDHCI: enumeration complete: 25 MHz, %u-bit, "
+-	    "high-speed (HOST_CONTROL 0x%02x)\n", bus_width,
+-	    hc_rd8(SDHCI_HOST_CONTROL));
++	{
++		const char *rate_str = "25 MHz";
++
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]) == 0) {
++			sdhci_clock_output();
++			sdhci_ext_csd_clear();
++			if (sdhci_read_pio_once(8, 0, 1, (void *)(se.dma + DMA_BOUNCE)) == 0 &&
++			    (dma_sync(SDHCI_BLOCK, TRUE),
++			     sdhci_ext_csd_check(bus_width, "50 MHz PIO"))) {
++				rate_str = "50 MHz";
++			} else {
++				printf("WHYRED SDHCI: 50 MHz PIO verify failed; falling back to 25 MHz\n");
++				(void)sdhci_gcc_set_apps(
++				    &santoni_gcc_rates[SANTONI_GCC_RATE_25M]);
++				sdhci_clock_output();
++			}
++		}
++#endif
++		se.enumerated = true;
++		printf("WHYRED SDHCI: enumeration complete: %s, %u-bit, "
++		    "high-speed (HOST_CONTROL 0x%02x)\n", rate_str, bus_width,
++		    hc_rd8(SDHCI_HOST_CONTROL));
++	}
+ 	return 0;
+ }
+ 
