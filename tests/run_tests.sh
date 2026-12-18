@@ -1245,6 +1245,15 @@ python3 tools/check_patch.py "$P204" -q \
 	--added-contains 'bsd/dev/sweet_cpufreq.c:0x17816000u'
 echo "ok   0204 enables verified ADMA2 reads on X00TD with PIO fallback"
 
+echo "== X00TD speedup: 0205 boosts perfcl CPU PLL and enables verified HS200 192 MHz =="
+P205="xnu/patches/0205-x00td-cpu-and-hs200-speedup.patch"
+python3 tools/check_patch.py "$P205" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:x00td_try_hs200' \
+	--added-contains 'bsd/dev/santoni_sdhci.c:192 MHz' \
+	--added-contains 'bsd/dev/sweet_cpufreq.c:0x17812000u' \
+	--added-contains 'bsd/dev/sweet_cpufreq.c:0x20004AA8u'
+echo "ok   0205 boosts perfcl PLL beyond 599 MHz and tunes HS200 192 MHz with 50 MHz fallback"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

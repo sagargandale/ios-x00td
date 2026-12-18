@@ -279,11 +279,14 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define CORE_VENDOR_SPEC        0x20c
 #define CORE_VENDOR_SPEC_ADMA_ERR0 0x214
 #define CORE_VENDOR_SPEC_CAP0   0x21c
+#define CORE_DLL_CONFIG_2       0x254
 #else
 #define CORE_VENDOR_SPEC        0x10c
 #define CORE_VENDOR_SPEC_ADMA_ERR0 0x114
 #define CORE_VENDOR_SPEC_CAP0   0x11c
+#define CORE_DLL_CONFIG_2       0x1b4
 #endif
+#define CORE_VS_CLK_PWRSAVE     0x00000002u     /* BIT(1) */
 /*
  * HC + 0x250: CORE_VENDOR_SPEC3. Bit 10 is CORE_FIFO_ALT_EN: with it set the
  * controller routes data through the command-queue "alternative FIFO" and the
@@ -321,10 +324,15 @@ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #endif
 #define CORE_DLL_LOCK           0x00000080u     /* BIT(7) */
 #define CORE_DLL_EN             0x00010000u     /* BIT(16) */
+#define CORE_DLL_CDR_EN         0x00020000u     /* BIT(17) */
 #define CORE_CK_OUT_EN          0x00040000u     /* BIT(18) */
+#define CORE_DLL_CDR_EXT_EN     0x00080000u     /* BIT(19) */
+#define CORE_DLL_MCLK_FREQ_192M 0x07000000u     /* [26:24] = 7 */
 #define CORE_DLL_PDN            0x20000000u     /* BIT(29) */
 #define CORE_DLL_RST            0x40000000u     /* BIT(30) */
 #define CORE_DLL_OFF            (CORE_DLL_RST | CORE_DLL_PDN)
+#define CORE_DLL_FLL_CYCLE_CNT  0x00040000u     /* BIT(18) in DLL_CONFIG_2 */
+#define CORE_DLL_CLK_DISABLE    0x00200000u     /* BIT(21) in DLL_CONFIG_2 */
 /* Legacy MCI window the bootloader drove (LK mmc.c MMC_BOOT_MCI_POWER/CLK). */
 #if defined(ARM64_BOARD_CONFIG_LAVENDER)
 #define CORE_MCI_POWER          0x324
@@ -392,10 +400,14 @@ static const struct santoni_gcc_rate santoni_gcc_rates[] = {
 	{ "400 kHz", 0x01u, 0xfcu, 0xfbu, 0x2017u },
 	{ "25 MHz",  0x01u, 0xfeu, 0xfdu, 0x211fu },
 	{ "50 MHz",  0x01u, 0xfeu, 0xfdu, 0x210fu },
+	{ "100 MHz", 0x01u, 0x00u, 0x00u, 0x010bu },
+	{ "192 MHz", 0x01u, 0xfeu, 0xfdu, 0x050fu },
 };
 #define SANTONI_GCC_RATE_400K   0
 #define SANTONI_GCC_RATE_25M    1
 #define SANTONI_GCC_RATE_50M    2
+#define SANTONI_GCC_RATE_100M   3
+#define SANTONI_GCC_RATE_192M   4
 
 /*
  * The relative card address the bootloader assigned in CMD3. Qualcomm LK/ABL
@@ -2216,7 +2228,7 @@ sdhci_take_over(void)
 	 * Name the build in the log. Matching a boot log to a patch by
 	 * guessing from its messages has already cost flash cycles.
 	 */
-	printf("WHYRED SDHCI: driver 0204 (root \"%s\", writes %s; boot "
+	printf("WHYRED SDHCI: driver 0205 (root \"%s\", writes %s; boot "
 	    "args decide whether the HFS+ root comes from eMMC)\n",
 	    se.part, se.writable ? "enabled" : "read-only");
 
@@ -3813,6 +3825,263 @@ x00td_read_adma2(uint8_t index, uint32_t arg, uint32_t count, uint64_t buf_pa,
 		delay(1);
 	}
 }
+
+static const uint32_t x00td_tuning_blk_128[32] = {
+	0xFF00FFFFu, 0x0000FFFFu, 0xCCCCFFFFu, 0xCCCC33CCu,
+	0xCC3333CCu, 0xFFFFCCCCu, 0xFFFFEEFFu, 0xFFEEEEFFu,
+	0xFFDDFFFFu, 0xDDDDFFFFu, 0xBBFFFFFFu, 0xBBFFFFFFu,
+	0xFFFFFFBBu, 0xFFFFFF77u, 0x77FF7777u, 0xFFEEDDBBu,
+	0x00FFFFFFu, 0x00FFFFFFu, 0xCCFFFF00u, 0xCC33CCCCu,
+	0x3333CCCCu, 0xFFCCCCCCu, 0xFFEEFFFFu, 0xEEEEFFFFu,
+	0xDDFFFFFFu, 0xDDFFFFFFu, 0xFFFFFFDDu, 0xFFFFFFBBu,
+	0xFFFFBBBBu, 0xFFFF77FFu, 0xFF7777FFu, 0xEEDDBB77u,
+};
+
+static int
+x00td_dll_poll_ck_out(uint32_t want)
+{
+	for (uint32_t i = 0; i < 50u; i++) {
+		if ((hc_rd(CORE_DLL_CONFIG) & CORE_CK_OUT_EN) == want) {
+			return 0;
+		}
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static int
+x00td_hs200_init_dll(void)
+{
+	uint32_t cfg = (hc_rd(CORE_DLL_CONFIG) & 0x0000ffffu);
+	uint32_t cfg2 = hc_rd(CORE_DLL_CONFIG_2);
+	uint32_t mclk_freq = (cfg2 & CORE_DLL_FLL_CYCLE_CNT) ? 80u : 40u;
+
+	if (cfg == 0u) {
+		cfg = 0x642cu;
+	}
+	cfg |= CORE_DLL_RST | CORE_DLL_PDN | CORE_DLL_MCLK_FREQ_192M;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	cfg2 = (cfg2 & ~(0xffu << 10)) | (mclk_freq << 10);
+	hc_wr(CORE_DLL_CONFIG_2, cfg2);
+	delay(5);
+
+	cfg &= ~CORE_DLL_RST;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	cfg &= ~CORE_DLL_PDN;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	hc_wr(CORE_DLL_CONFIG_2, hc_rd(CORE_DLL_CONFIG_2) & ~CORE_DLL_CLK_DISABLE);
+	cfg |= CORE_DLL_EN;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	cfg |= CORE_CK_OUT_EN;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+
+	for (uint32_t i = 0; i < 200u; i++) {
+		if (hc_rd(CORE_DLL_STATUS) & CORE_DLL_LOCK) {
+			return 0;
+		}
+		delay(1);
+	}
+	return ETIMEDOUT;
+}
+
+static int
+x00td_hs200_set_phase(uint8_t phase)
+{
+	static const uint8_t grey[16] = {
+		0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5, 0x4,
+		0xC, 0xD, 0xF, 0xE, 0xA, 0xB, 0x9, 0x8,
+	};
+	uint32_t cfg = hc_rd(CORE_DLL_CONFIG) & ~CORE_CK_OUT_EN;
+	int err;
+
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	err = x00td_dll_poll_ck_out(0u);
+	if (err) {
+		return err;
+	}
+	cfg = (hc_rd(CORE_DLL_CONFIG) & ~(0xfu << 20)) |
+	    ((uint32_t)grey[phase & 0xfu] << 20);
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	hc_wr(CORE_DLL_CONFIG, cfg | CORE_CK_OUT_EN);
+	err = x00td_dll_poll_ck_out(CORE_CK_OUT_EN);
+	if (err) {
+		return err;
+	}
+	cfg = (hc_rd(CORE_DLL_CONFIG) | CORE_DLL_CDR_EN) & ~CORE_DLL_CDR_EXT_EN;
+	hc_wr(CORE_DLL_CONFIG, cfg);
+	return 0;
+}
+
+static int
+x00td_hs200_read_tuning_blk(uint32_t *out32)
+{
+	uint64_t deadline;
+	int err;
+
+	err = sdhci_poll_state(SDHCI_CMD_INHIBIT | SDHCI_DATA_INHIBIT,
+	    CMD_TIMEOUT_NS);
+	if (err) {
+		return err;
+	}
+	hc_wr(SDHCI_INT_STATUS, hc_rd(SDHCI_INT_STATUS));
+	hc_wr16(SDHCI_BLOCK_SIZE, SDHCI_MAKE_BLKSZ(7, 128u));
+	hc_wr16(SDHCI_BLOCK_COUNT, 1u);
+	hc_wr(SDHCI_ARGUMENT, 0u);
+	hc_wr(SDHCI_TRANSFER_MODE,
+	    ((uint32_t)SDHCI_MAKE_CMD(21, SDHCI_CMD_RESP_SHORT | SDHCI_CMD_CRC |
+	    SDHCI_CMD_INDEX | SDHCI_CMD_DATA) << 16) | SDHCI_TRNS_READ);
+
+	nanoseconds_to_absolutetime(50ull * 1000ull * 1000ull, &deadline);
+	deadline += mach_absolute_time();
+	for (;;) {
+		uint32_t st = hc_rd(SDHCI_INT_STATUS);
+		if (st & SDHCI_INT_ERR) {
+			hc_wr(SDHCI_INT_STATUS, st);
+			return EIO;
+		}
+		if (st & SDHCI_INT_BRR) {
+			hc_wr(SDHCI_INT_STATUS, SDHCI_INT_CC | SDHCI_INT_BRR);
+			for (uint32_t w = 0; w < 32u; w++) {
+				out32[w] = hc_rd(SDHCI_BUFFER);
+			}
+			for (uint32_t i = 0; i < 1000u; i++) {
+				uint32_t t = hc_rd(SDHCI_INT_STATUS);
+				if (t & (SDHCI_INT_TC | SDHCI_INT_ERR)) {
+					hc_wr(SDHCI_INT_STATUS, t);
+					return (t & SDHCI_INT_ERR) ? EIO : 0;
+				}
+				if (!(hc_rd(SDHCI_PRESENT_STATE) &
+				    SDHCI_PSTATE_DATA_ACTIVE)) {
+					return 0;
+				}
+			}
+			return 0;
+		}
+		if (mach_absolute_time() > deadline) {
+			return ETIMEDOUT;
+		}
+		delay(1);
+	}
+}
+
+static bool
+x00td_try_hs200(const uint8_t *ref_lba0)
+{
+	uint32_t hs200_on = 1u;
+	void *bounce = (void *)(se.dma + DMA_BOUNCE);
+	uint8_t saved_hc = hc_rd8(SDHCI_HOST_CONTROL);
+	uint16_t saved_hc2 = hc_rd16(SDHCI_HOST_CONTROL2);
+	uint32_t saved_vs = hc_rd(CORE_VENDOR_SPEC);
+	uint32_t dev_type = 0;
+	uint8_t good[16];
+	uint32_t ngood = 0;
+	uint8_t last_good = 0;
+	uint32_t tbuf[32];
+	uint32_t best_start = 0, best_len = 0;
+	uint8_t best_phase;
+
+	PE_parse_boot_argn("x00tdhs200", &hs200_on, sizeof(hs200_on));
+	if (!hs200_on || x00td_adma_mode == 0) {
+		return false;
+	}
+	if (sdhci_read_pio_once(8, 0, 1, bounce) != 0) {
+		return false;
+	}
+	dma_sync(SDHCI_BLOCK, TRUE);
+	dev_type = ((uint8_t *)bounce)[196];
+	if ((dev_type & 0x10u) == 0u) {
+		printf("WHYRED SDHCI: eMMC EXT_CSD[196]=0x%02x lacks HS200; "
+		    "keeping 50 MHz\n", dev_type);
+		return false;
+	}
+
+	if (sdhci_switch_ext_csd(185, 2, SDHCI_CTRL_HISPD, 0,
+	    "HS_TIMING=2 (HS200)") != 0) {
+		return false;
+	}
+	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((saved_hc2 & ~0x0007u) | 0x0003u));
+	if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_192M]) != 0) {
+		goto rollback;
+	}
+	hc_wr(CORE_VENDOR_SPEC, saved_vs & ~CORE_VS_CLK_PWRSAVE);
+	if (x00td_hs200_init_dll() != 0) {
+		printf("WHYRED SDHCI: HS200 DLL failed to lock; rolling back\n");
+		goto rollback;
+	}
+
+	for (uint8_t ph = 0; ph < 16u; ph++) {
+		if (x00td_hs200_set_phase(ph) != 0) {
+			goto rollback;
+		}
+		if (x00td_hs200_read_tuning_blk(tbuf) == 0 &&
+		    memcmp(tbuf, x00td_tuning_blk_128, sizeof(tbuf)) == 0) {
+			good[ph] = 1u;
+			last_good = ph;
+			ngood++;
+		} else {
+			good[ph] = 0u;
+			(void)x00td_hs200_set_phase(last_good);
+			sdhci_recover(false);
+			(void)sdhci_wait_card_ready(se.rca, "HS200 tune recover");
+		}
+	}
+	if (ngood == 0u) {
+		printf("WHYRED SDHCI: HS200 no valid tuning phase; rolling back\n");
+		goto rollback;
+	}
+	for (uint32_t s = 0; s < 16u; s++) {
+		uint32_t len = 0;
+		if (!good[s]) {
+			continue;
+		}
+		while (len < 16u && good[(s + len) & 0xfu]) {
+			len++;
+		}
+		if (len > best_len) {
+			best_len = len;
+			best_start = s;
+		}
+	}
+	uint32_t off = (best_len * 3u) / 4u;
+	if (off > 0u) {
+		off--;
+	}
+	best_phase = (uint8_t)((best_start + off) & 0xfu);
+	if (x00td_hs200_set_phase(best_phase) != 0) {
+		goto rollback;
+	}
+	hc_wr(CORE_VENDOR_SPEC, saved_vs);
+
+	memset(bounce, 0, 8u * SDHCI_BLOCK);
+	dma_sync(8u * SDHCI_BLOCK, TRUE);
+	if (x00td_read_adma2(17, 0, 1, se.dma_pa + DMA_BOUNCE,
+	    x00td_adma_mode == 1, false) != 0 ||
+	    memcmp(ref_lba0, bounce, SDHCI_BLOCK) != 0 ||
+	    x00td_read_adma2(18, 0, 8, se.dma_pa + DMA_BOUNCE,
+	    x00td_adma_mode == 1, false) != 0 ||
+	    memcmp(ref_lba0, bounce, SDHCI_BLOCK) != 0) {
+		printf("WHYRED SDHCI: HS200 192 MHz ADMA2 verify failed; "
+		    "rolling back\n");
+		goto rollback;
+	}
+	printf("WHYRED SDHCI: HS200 192 MHz tuned (phase %u, %u/16 good) "
+	    "+ ADMA2 verified\n", best_phase, ngood);
+	return true;
+
+rollback:
+	sdhci_recover(false);
+	(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
+	hc_wr16(SDHCI_HOST_CONTROL2, saved_hc2);
+	hc_wr8(SDHCI_HOST_CONTROL, saved_hc);
+	hc_wr(CORE_VENDOR_SPEC, saved_vs);
+	hc_wr(CORE_DLL_CONFIG,
+	    (hc_rd(CORE_DLL_CONFIG) | CORE_DLL_RST | CORE_DLL_PDN) &
+	    ~CORE_CK_OUT_EN);
+	sdhci_clock_output();
+	(void)sdhci_switch_ext_csd(185, 1, SDHCI_CTRL_HISPD, 0,
+	    "HS200 rollback HS");
+	return false;
+}
 #endif
 
 static _Atomic uint64_t x00td_rd_calls;
@@ -4647,6 +4916,8 @@ santoni_sdhci_init(void)
 			if (x00td_adma_mode == 0) {
 				printf("WHYRED SDHCI: ADMA2 self-test failed; "
 				    "keeping PIO\n");
+			} else {
+				(void)x00td_try_hs200(ref);
 			}
 		}
 	}
