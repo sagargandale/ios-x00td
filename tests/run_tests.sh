@@ -1279,6 +1279,15 @@ python3 tools/check_patch.py "$P208" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:read_nf'
 echo "ok   0208 replaces blocking delay() in X00TD I2C bit-bang with mach_absolute_time spin"
 
+echo "== X00TD UX: 0209 scales 1125x2436 iPhone X canvas for status bar + adds Power/Vol+ keys =="
+P209="xnu/patches/0209-x00td-statusbar-scale-and-keys.patch"
+python3 tools/check_patch.py "$P209" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_scale_x' \
+	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:sweetfb_scale' \
+	--added-contains 'bsd/dev/santoni_touch.c:x00td_keys_init' \
+	--added-contains 'bsd/dev/santoni_touch.c:X00TD_GPIO_VOL_UP'
+echo "ok   0209 scales 1125x2436 for real iOS status bar and polls Power + Vol+ keys on X00TD"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

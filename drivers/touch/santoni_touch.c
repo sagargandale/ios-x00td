@@ -74,6 +74,7 @@ extern int sweet_i2c_init(void);
 extern int sweet_i2c_xfer(uint8_t addr, const uint8_t *w, int wl, uint8_t *r,
     int rl);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
+extern void sweet_hid_key(int key, int down);
 
 #define WHYRED_TLMM_BASE	0x03000000ULL	/* vendor DTS: pinctrl@03000000 */
 #define WHYRED_TLMM_SOUTH	0x00100000u	/* GPIO 0..9 (GPIO 10..15 are NORTH) */
@@ -90,6 +91,12 @@ extern void sweet_hid_touch(int finger, int down, int x, int y);
 #define WHYRED_SCL		15
 #define WHYRED_RST		66
 #define WHYRED_IRQ		67
+#define X00TD_GPIO_VOL_UP	44
+#define X00TD_SPMI_CORE_PA	0x0800f000ULL
+#define X00TD_SPMI_CNFG_PA	0x0800a000ULL
+#define X00TD_SPMI_OBS_PA	0x09400000ULL
+#define X00TD_SPMI_PON_PPID	0x008u
+#define X00TD_SPMI_PON_RT	0x0810u
 #else
 #define WHYRED_SDA		2
 #define WHYRED_SCL		3
@@ -1062,6 +1069,155 @@ dsx_diag(void)
  */
 static struct touch_pin touch_irq;
 static int touch_irq_ready;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static struct touch_pin x00td_vol_up;
+static int x00td_vol_ready;
+static vm_offset_t x00td_pon_obs;
+static int x00td_keys_sleep_chan;
+static int x00td_keys_started;
+
+static uint32_t
+x00td_mmio_rd(vm_offset_t addr)
+{
+	uint32_t v = *(volatile uint32_t *)addr;
+	__asm__ volatile("dmb oshld" ::: "memory");
+	return v;
+}
+
+static void
+x00td_keys_wait(unsigned ms)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline(&x00td_keys_sleep_chan, THREAD_UNINT, deadline);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static int
+x00td_pon_read(uint8_t *out)
+{
+	uint64_t span, end;
+	uint32_t cmd = (1u << 27) | ((X00TD_SPMI_PON_RT & 0xffu) << 4);
+
+	if (!x00td_pon_obs) {
+		return EIO;
+	}
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)x00td_pon_obs = cmd;
+	__asm__ volatile("dsb osh" ::: "memory");
+	nanoseconds_to_absolutetime(1000000ULL, &span);
+	end = mach_absolute_time() + span;
+	while (mach_absolute_time() < end) {
+		uint32_t st = x00td_mmio_rd(x00td_pon_obs + 0x08u);
+		if (st & 1u) {
+			if (st & 0x0eu) {
+				return EIO;
+			}
+			*out = (uint8_t)x00td_mmio_rd(x00td_pon_obs + 0x18u);
+			return 0;
+		}
+		__asm__ volatile("yield" ::: "memory");
+	}
+	return ETIMEDOUT;
+}
+
+static void
+x00td_keys_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	int pwr_down = 0, vol_down = 0;
+	unsigned pon_errs = 0;
+
+	printf("X00TD KEYS: polling thread started (pon=%d vol_up=%d)\n",
+	    x00td_pon_obs != 0, x00td_vol_ready);
+	for (;;) {
+		if (x00td_pon_obs) {
+			uint8_t pon = 0;
+			if (x00td_pon_read(&pon) == 0) {
+				int now = (pon & 1u) ? 1 : 0;
+				if (now != pwr_down) {
+					pwr_down = now;
+					printf("X00TD KEYS: key=0 (power) down=%d pon=0x%02x\n",
+					    pwr_down, pon);
+					sweet_hid_key(0, pwr_down);
+				}
+				pon_errs = 0;
+			} else if ((pon_errs++ % 250u) == 0u) {
+				printf("X00TD KEYS: PON read error #%u\n", pon_errs);
+			}
+		}
+		if (x00td_vol_ready) {
+			/* gpio_keys/vol_up is GPIO 44 active-low. */
+			int now = !pin_read(&x00td_vol_up);
+			if (now != vol_down) {
+				vol_down = now;
+				printf("X00TD KEYS: key=1 (vol_up) down=%d\n", vol_down);
+				sweet_hid_key(1, vol_down);
+			}
+		}
+		x00td_keys_wait(20);
+	}
+}
+
+static void
+x00td_keys_init(vm_offset_t south)
+{
+	uint32_t on = 1;
+	vm_offset_t core, cnfg;
+	uint32_t arb_ver = 0, apids = 0, map0 = 0;
+	uint16_t pon_apid = 0xffffu;
+	thread_t thread;
+
+	if (x00td_keys_started) {
+		return;
+	}
+	x00td_keys_started = 1;
+	(void)PE_parse_boot_argn("sweetkeys", &on, sizeof(on));
+	if (!on) {
+		printf("X00TD KEYS: disabled (sweetkeys=0)\n");
+		return;
+	}
+	pin_setup(&x00td_vol_up, south, X00TD_GPIO_VOL_UP);
+	x00td_vol_ready = 1;
+	core = ml_io_map_unmappable(X00TD_SPMI_CORE_PA, 0x1000, VM_WIMG_IO);
+	cnfg = ml_io_map_unmappable(X00TD_SPMI_CNFG_PA, 0x2000, VM_WIMG_IO);
+	if (core && cnfg) {
+		arb_ver = x00td_mmio_rd(core + 0x0u);
+		apids = x00td_mmio_rd(core + 0x4u) & 0x7ffu;
+		if (arb_ver >= 0x20000000u && arb_ver < 0x40000000u) {
+			for (uint32_t i = 0; i < 512u; i++) {
+				uint32_t m = x00td_mmio_rd(cnfg + 0x800u + 4u * i);
+				if (!map0 && m != 0) {
+					map0 = m;
+				}
+				if (m != 0 && ((m >> 8) & 0xfffu) == X00TD_SPMI_PON_PPID) {
+					pon_apid = (uint16_t)i;
+					break;
+				}
+			}
+			if (pon_apid == 0xffffu) {
+				for (uint32_t i = 0; i < 512u; i++) {
+					uint32_t m = x00td_mmio_rd(cnfg + 0x800u + 4u * i);
+					if (m != 0 && (m & 0xfffu) == X00TD_SPMI_PON_PPID) {
+						pon_apid = (uint16_t)i;
+						break;
+					}
+				}
+			}
+			if (pon_apid < 512u) {
+				x00td_pon_obs = ml_io_map_unmappable(
+				    X00TD_SPMI_OBS_PA + 0x8000ULL * pon_apid,
+				    0x1000, VM_WIMG_IO);
+			}
+		}
+	}
+	printf("X00TD KEYS: arb=0x%x apids=%u map0=0x%08x pon-apid=%u vol44=%d\n",
+	    arb_ver, apids, map0, pon_apid, pin_read(&x00td_vol_up));
+	if (kernel_thread_start(x00td_keys_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+#endif
 
 #if defined(ARM64_BOARD_CONFIG_X00TD)
 static struct dsx_funcs x00td_dsx;
@@ -1654,6 +1810,7 @@ santoni_touch_probe(void)
 		printf("X00TD TOUCH: no DSX at 0x%02x (acks %d, sda %d scl %d)\n",
 		    DSX_ADDR, acks, pin_read(&touch_sda), pin_read(&touch_scl));
 	}
+	x00td_keys_init(south);
 
 	if (saw_rmi) {
 		touch_irq_setup(north);

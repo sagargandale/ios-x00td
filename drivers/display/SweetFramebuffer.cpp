@@ -123,6 +123,10 @@ enum {
 #define SWEET_FB_LOGICAL_H              2436
 #define SWEET_FB_FORMAT_BGRA            0x42475241
 
+static uint16_t sweet_scale_x[2048];
+static uint16_t sweet_scale_y[4096];
+static uint32_t sweet_scale_row[2048];
+
 class IOMobileFramebuffer : public IOService {
 	OSDeclareDefaultStructors(IOMobileFramebuffer);
 };
@@ -145,6 +149,7 @@ public:
 	uint32_t      fWidth, fHeight, fRowBytes;
 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+	bool          fScale;                   /* scale logical canvas to panel */
 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
 	IOMemoryMap  *fMap;
 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
@@ -315,17 +320,34 @@ AppleCLCD::start(IOService *provider)
 		IOLog("SWEET FB: no boot framebuffer\n");
 		return false;
 	}
-	int native = 0;
+	int native = 0, scale = 0;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	scale = !native;
+#endif
+	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
 	fLogicalW = fWidth;
 	fLogicalH = fHeight;
 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
 		fLogicalW = SWEET_FB_LOGICAL_W;
 		fLogicalH = SWEET_FB_LOGICAL_H;
 	}
-	/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
-	fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
-	fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+	fScale = (scale != 0 && (fLogicalW != fWidth || fLogicalH != fHeight) &&
+	    fWidth <= 2048 && fHeight <= 4096);
+	if (fScale) {
+		fOffX = 0;
+		fOffY = 0;
+		for (uint32_t px = 0; px < fWidth; px++) {
+			sweet_scale_x[px] = (uint16_t)(((uint64_t)px * fLogicalW) / fWidth);
+		}
+		for (uint32_t py = 0; py < fHeight; py++) {
+			sweet_scale_y[py] = (uint16_t)(((uint64_t)py * fLogicalH) / fHeight);
+		}
+	} else {
+		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+		fOffY = (int32_t)(fLogicalH - fHeight) / 2;
+	}
 	fLock = IOLockAlloc();
 	fClients = OSArray::withCapacity(4);
 	fSurface = sweet_surface_create_physical(fPhys, fWidth, fHeight, fRowBytes, SWEET_FB_FORMAT_BGRA);
@@ -910,7 +932,7 @@ AppleCLCD::flipFrom(const uint8_t *src, uint32_t srcStride)
 bool
 AppleCLCD::directPresent(const uint8_t *rec)
 {
-	if (fVig0 == NULL) {
+	if (fVig0 == NULL || fScale) {
 		return false;
 	}
 	uint32_t mask = get32(rec, 0x104), layer = 32, n = 0;
@@ -1053,12 +1075,6 @@ AppleCLCD::present(const uint8_t *rec)
 		if (sx < 0 || sy < 0) {
 			sx = sy = 0;
 		}
-		if (dx < 0 || dy < 0) {
-			dx = dy = 0;
-		}
-		/* Logical (presented) display coordinates -> panel coordinates. */
-		dx -= fOffX;
-		dy -= fOffY;
 		if (dx < 0) {
 			sx -= dx;
 			w += dx;
@@ -1069,29 +1085,89 @@ AppleCLCD::present(const uint8_t *rec)
 			h += dy;
 			dy = 0;
 		}
-		if (w > (int32_t)s->width - sx) {
-			w = (int32_t)s->width - sx;
-		}
-		if (h > (int32_t)s->height - sy) {
-			h = (int32_t)s->height - sy;
-		}
-		if (w > (int32_t)fWidth - dx) {
-			w = (int32_t)fWidth - dx;
-		}
-		if (h > (int32_t)fHeight - dy) {
-			h = (int32_t)fHeight - dy;
-		}
-		uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
-		    (uint64_t)(sx + w) * 4;
-		if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
-		    s->memory == NULL || last > s->memory->getLength()) {
-			src = 0;
-		}
-		if (src != 0 && bpe == 4) {
-			for (int32_t y = 0; y < h; y++) {
-				memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
-				    (size_t)w * 4);
+		if (fScale) {
+			if (w > (int32_t)s->width - sx) {
+				w = (int32_t)s->width - sx;
+			}
+			if (h > (int32_t)s->height - sy) {
+				h = (int32_t)s->height - sy;
+			}
+			if (w > (int32_t)fLogicalW - dx) {
+				w = (int32_t)fLogicalW - dx;
+			}
+			if (h > (int32_t)fLogicalH - dy) {
+				h = (int32_t)fLogicalH - dy;
+			}
+			uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+			    (uint64_t)(sx + w) * 4;
+			if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+			    s->memory == NULL || last > s->memory->getLength()) {
+				src = 0;
+			}
+			if (src != 0 && bpe == 4) {
+				uint32_t px0 = (uint32_t)(((uint64_t)dx * fWidth) / fLogicalW);
+				while (px0 < fWidth && (int32_t)sweet_scale_x[px0] < dx) {
+					px0++;
+				}
+				uint32_t px1 = px0;
+				while (px1 < fWidth && (int32_t)sweet_scale_x[px1] < dx + w) {
+					px1++;
+				}
+				uint32_t py0 = (uint32_t)(((uint64_t)dy * fHeight) / fLogicalH);
+				while (py0 < fHeight && (int32_t)sweet_scale_y[py0] < dy) {
+					py0++;
+				}
+				uint32_t pw = px1 - px0;
+				if (pw > 0) {
+					for (uint32_t py = py0; py < fHeight && (int32_t)sweet_scale_y[py] < dy + h; py++) {
+						const uint32_t *sr = (const uint32_t *)(src + s->offset +
+						    (uint64_t)(sy + (int32_t)sweet_scale_y[py] - dy) * s->bytesPerRow);
+						for (uint32_t i = 0; i < pw; i++) {
+							sweet_scale_row[i] = sr[sx + (int32_t)sweet_scale_x[px0 + i] - dx];
+						}
+						memcpy((void *)(dst + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4),
+						    sweet_scale_row, (size_t)pw * 4);
+					}
+				}
+			}
+		} else {
+			/* Logical (presented) display coordinates -> panel coordinates. */
+			dx -= fOffX;
+			dy -= fOffY;
+			if (dx < 0) {
+				sx -= dx;
+				w += dx;
+				dx = 0;
+			}
+			if (dy < 0) {
+				sy -= dy;
+				h += dy;
+				dy = 0;
+			}
+			if (w > (int32_t)s->width - sx) {
+				w = (int32_t)s->width - sx;
+			}
+			if (h > (int32_t)s->height - sy) {
+				h = (int32_t)s->height - sy;
+			}
+			if (w > (int32_t)fWidth - dx) {
+				w = (int32_t)fWidth - dx;
+			}
+			if (h > (int32_t)fHeight - dy) {
+				h = (int32_t)fHeight - dy;
+			}
+			uint64_t last = (uint64_t)s->offset + (uint64_t)(sy + h - 1) * s->bytesPerRow +
+			    (uint64_t)(sx + w) * 4;
+			if (w <= 0 || h <= 0 || s->elementWidth != 1 || s->elementHeight != 1 ||
+			    s->memory == NULL || last > s->memory->getLength()) {
+				src = 0;
+			}
+			if (src != 0 && bpe == 4) {
+				for (int32_t y = 0; y < h; y++) {
+					memcpy((void *)(dst + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+					    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+					    (size_t)w * 4);
+				}
 			}
 		}
 		s->release();
