@@ -1288,6 +1288,14 @@ python3 tools/check_patch.py "$P209" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:X00TD_GPIO_VOL_UP'
 echo "ok   0209 scales 1125x2436 for real iOS status bar and polls Power + Vol+ keys on X00TD"
 
+echo "== X00TD Display Scaling: 0210 uniform 998x2160 bilinear scaling + touch alignment =="
+P210="xnu/patches/0210-x00td-uniform-bilinear-scaling.patch"
+python3 tools/check_patch.py "$P210" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweetfb_aspect' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_lerp32' \
+	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:sweetfb_aspect'
+echo "ok   0210 uniform aspect-preserving bilinear scaling and aligned touch bounds"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

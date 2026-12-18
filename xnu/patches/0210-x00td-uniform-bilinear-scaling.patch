@@ -1,0 +1,273 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -125,8 +125,19 @@ enum {
+ 
+ static uint16_t sweet_scale_x[2048];
+ static uint16_t sweet_scale_y[4096];
++static uint8_t  sweet_scale_fx[2048];
++static uint8_t  sweet_scale_fy[4096];
+ static uint32_t sweet_scale_row[2048];
+ 
++static inline uint32_t
++sweet_lerp32(uint32_t a, uint32_t b, uint32_t t)
++{
++	uint32_t it = 256u - t;
++	uint32_t rb = (((a & 0x00ff00ffu) * it) + ((b & 0x00ff00ffu) * t)) >> 8;
++	uint32_t ag = ((((a >> 8) & 0x00ff00ffu) * it) + (((b >> 8) & 0x00ff00ffu) * t));
++	return (rb & 0x00ff00ffu) | (ag & 0xff00ff00u);
++}
++
+ class IOMobileFramebuffer : public IOService {
+ 	OSDeclareDefaultStructors(IOMobileFramebuffer);
+ };
+@@ -149,6 +160,7 @@ public:
+ 	uint32_t      fWidth, fHeight, fRowBytes;
+ 	uint32_t      fLogicalW, fLogicalH;     /* size reported to userland */
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
++	uint32_t      fOutX, fOutY, fOutW, fOutH; /* scaled panel sub-rectangle */
+ 	bool          fScale;                   /* scale logical canvas to panel */
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+@@ -320,12 +332,14 @@ AppleCLCD::start(IOService *provider)
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+-	int native = 0, scale = 0;
++	int native = 0, scale = 0, aspect = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 	scale = !native;
++	aspect = 1;
+ #endif
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+ 	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+@@ -334,15 +348,54 @@ AppleCLCD::start(IOService *provider)
+ 	}
+ 	fScale = (scale != 0 && (fLogicalW != fWidth || fLogicalH != fHeight) &&
+ 	    fWidth <= 2048 && fHeight <= 4096);
++	fOutX = 0;
++	fOutY = 0;
++	fOutW = fWidth;
++	fOutH = fHeight;
+ 	if (fScale) {
+ 		fOffX = 0;
+ 		fOffY = 0;
+-		for (uint32_t px = 0; px < fWidth; px++) {
+-			sweet_scale_x[px] = (uint16_t)(((uint64_t)px * fLogicalW) / fWidth);
++		if (aspect != 0) {
++			if ((uint64_t)fWidth * fLogicalH > (uint64_t)fHeight * fLogicalW) {
++				fOutH = fHeight;
++				fOutW = (uint32_t)(((uint64_t)fHeight * fLogicalW + fLogicalH / 2) / fLogicalH);
++			} else {
++				fOutW = fWidth;
++				fOutH = (uint32_t)(((uint64_t)fWidth * fLogicalH + fLogicalW / 2) / fLogicalW);
++			}
++			if (fOutW > fWidth) {
++				fOutW = fWidth;
++			}
++			if (fOutH > fHeight) {
++				fOutH = fHeight;
++			}
++			fOutX = (fWidth - fOutW) / 2;
++			fOutY = (fHeight - fOutH) / 2;
+ 		}
+-		for (uint32_t py = 0; py < fHeight; py++) {
+-			sweet_scale_y[py] = (uint16_t)(((uint64_t)py * fLogicalH) / fHeight);
++		int64_t maxu = (int64_t)(fLogicalW - 1) << 8;
++		for (uint32_t ox = 0; ox < fOutW; ox++) {
++			int64_t u = ((int64_t)(2 * ox + 1) * fLogicalW << 8) / (2 * fOutW) - 128;
++			if (u < 0) {
++				u = 0;
++			} else if (u > maxu) {
++				u = maxu;
++			}
++			sweet_scale_x[ox] = (uint16_t)(u >> 8);
++			sweet_scale_fx[ox] = (uint8_t)(u & 0xff);
+ 		}
++		int64_t maxv = (int64_t)(fLogicalH - 1) << 8;
++		for (uint32_t oy = 0; oy < fOutH; oy++) {
++			int64_t v = ((int64_t)(2 * oy + 1) * fLogicalH << 8) / (2 * fOutH) - 128;
++			if (v < 0) {
++				v = 0;
++			} else if (v > maxv) {
++				v = maxv;
++			}
++			sweet_scale_y[oy] = (uint16_t)(v >> 8);
++			sweet_scale_fy[oy] = (uint8_t)(v & 0xff);
++		}
++		IOLog("SWEET FB: scaling %ux%u -> %ux%u+%u+%u (aspect=%d bilinear)\n",
++		    fLogicalW, fLogicalH, fOutW, fOutH, fOutX, fOutY, aspect);
+ 	} else {
+ 		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+ 		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+@@ -1041,6 +1094,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 			 * writes the read-only-late cons_ops_index and panics. */
+ 			sweet_console_muted = 1;
+ 		}
++		if (fScale && (fOutX > 0 || fOutY > 0 || fOutW < fWidth || fOutH < fHeight)) {
++			if (fFlip[0] != NULL) {
++				bzero(fFlip[0]->getBytesNoCopy(), (size_t)fHeight * fRowBytes);
++				bzero(fFlip[1]->getBytesNoCopy(), (size_t)fHeight * fRowBytes);
++			} else if (fPixels != 0) {
++				bzero((void *)fPixels, (size_t)fHeight * fRowBytes);
++			}
++		}
+ 	}
+ 
+ 	for (uint32_t layer = 0; layer < SWEET_FB_LAYERS; layer++) {
+@@ -1105,28 +1166,46 @@ AppleCLCD::present(const uint8_t *rec)
+ 				src = 0;
+ 			}
+ 			if (src != 0 && bpe == 4) {
+-				uint32_t px0 = (uint32_t)(((uint64_t)dx * fWidth) / fLogicalW);
+-				while (px0 < fWidth && (int32_t)sweet_scale_x[px0] < dx) {
+-					px0++;
++				uint32_t ox0 = (uint32_t)(((uint64_t)dx * fOutW) / fLogicalW);
++				while (ox0 > 0 && (int32_t)sweet_scale_x[ox0 - 1] >= dx) {
++					ox0--;
++				}
++				while (ox0 < fOutW && (int32_t)sweet_scale_x[ox0] < dx) {
++					ox0++;
++				}
++				uint32_t ox1 = ox0;
++				while (ox1 < fOutW && (int32_t)sweet_scale_x[ox1] < dx + w) {
++					ox1++;
+ 				}
+-				uint32_t px1 = px0;
+-				while (px1 < fWidth && (int32_t)sweet_scale_x[px1] < dx + w) {
+-					px1++;
++				uint32_t oy0 = (uint32_t)(((uint64_t)dy * fOutH) / fLogicalH);
++				while (oy0 > 0 && (int32_t)sweet_scale_y[oy0 - 1] >= dy) {
++					oy0--;
+ 				}
+-				uint32_t py0 = (uint32_t)(((uint64_t)dy * fHeight) / fLogicalH);
+-				while (py0 < fHeight && (int32_t)sweet_scale_y[py0] < dy) {
+-					py0++;
++				while (oy0 < fOutH && (int32_t)sweet_scale_y[oy0] < dy) {
++					oy0++;
+ 				}
+-				uint32_t pw = px1 - px0;
++				uint32_t pw = ox1 - ox0;
+ 				if (pw > 0) {
+-					for (uint32_t py = py0; py < fHeight && (int32_t)sweet_scale_y[py] < dy + h; py++) {
+-						const uint32_t *sr = (const uint32_t *)(src + s->offset +
+-						    (uint64_t)(sy + (int32_t)sweet_scale_y[py] - dy) * s->bytesPerRow);
++					for (uint32_t oy = oy0; oy < fOutH && (int32_t)sweet_scale_y[oy] < dy + h; oy++) {
++						uint32_t y0 = sweet_scale_y[oy];
++						uint32_t y1 = ((int32_t)y0 + 1 < dy + h) ? (y0 + 1) : y0;
++						const uint32_t *sr0 = (const uint32_t *)(src + s->offset +
++						    (uint64_t)(sy + (int32_t)y0 - dy) * s->bytesPerRow);
++						const uint32_t *sr1 = (const uint32_t *)(src + s->offset +
++						    (uint64_t)(sy + (int32_t)y1 - dy) * s->bytesPerRow);
++						uint32_t fy = sweet_scale_fy[oy];
+ 						for (uint32_t i = 0; i < pw; i++) {
+-							sweet_scale_row[i] = sr[sx + (int32_t)sweet_scale_x[px0 + i] - dx];
++							uint32_t ox = ox0 + i;
++							uint32_t x0 = sweet_scale_x[ox];
++							int32_t ix0 = sx + (int32_t)x0 - dx;
++							int32_t ix1 = ((int32_t)x0 + 1 < dx + w) ? (ix0 + 1) : ix0;
++							uint32_t fx = sweet_scale_fx[ox];
++							uint32_t top = sweet_lerp32(sr0[ix0], sr0[ix1], fx);
++							uint32_t bot = sweet_lerp32(sr1[ix0], sr1[ix1], fx);
++							sweet_scale_row[i] = sweet_lerp32(top, bot, fy);
+ 						}
+-						memcpy((void *)(dst + (uint64_t)py * fRowBytes + (uint64_t)px0 * 4),
+-						    sweet_scale_row, (size_t)pw * 4);
++						memcpy((void *)(dst + (uint64_t)(fOutY + oy) * fRowBytes +
++						    (uint64_t)(fOutX + ox0) * 4), sweet_scale_row, (size_t)pw * 4);
+ 					}
+ 				}
+ 			}
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -437,17 +437,41 @@ SweetHIDTouch::start(IOService *provider)
+ 	if (!fLock || !IOHIDEventService::start(provider)) {
+ 		return false;
+ 	}
+-	int native = 0, scale = 0;
++	int native = 0, scale = 0, aspect = 0;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 	scale = !native;
++	aspect = 1;
+ #endif
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
++	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
+ 	if (scale) {
+-		fLogicalW = 1080;
+-		fLogicalH = 2400;
+-		fOffX = 0;
+-		fOffY = 0;
++		uint32_t panW = 1080, panH = 2400;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		panH = 2160;
++#endif
++		uint32_t outW = panW, outH = panH, outX = 0, outY = 0;
++		if (aspect != 0) {
++			if ((uint64_t)panW * 2436u > (uint64_t)panH * 1125u) {
++				outH = panH;
++				outW = (uint32_t)(((uint64_t)panH * 1125u + 1218u) / 2436u);
++			} else {
++				outW = panW;
++				outH = (uint32_t)(((uint64_t)panW * 2436u + 562u) / 1125u);
++			}
++			if (outW > panW) {
++				outW = panW;
++			}
++			if (outH > panH) {
++				outH = panH;
++			}
++			outX = (panW - outW) / 2;
++			outY = (panH - outH) / 2;
++		}
++		fOffX = -(int32_t)outX;
++		fLogicalW = (int32_t)outW;
++		fOffY = -(int32_t)(((uint64_t)outY * 2400u + panH / 2) / panH);
++		fLogicalH = (int32_t)(((uint64_t)outH * 2400u + panH / 2) / panH);
+ 	} else {
+ 		fLogicalW = native ? 1080 : 1125;
+ 		fLogicalH = native ? 2400 : 2436;
+@@ -487,17 +511,35 @@ SweetHIDTouch::touch(int finger, bool down, int x, int y)
+ 
+ 	IOLockLock(fLock);
+ 	bool was = fDown[finger];
+-	/* Panel pixels -> the presented 1125x2436 display (SweetFramebuffer.cpp). */
+-	IOFixed nx = (IOFixed)(((int64_t)(x + fOffX) << 16) / fLogicalW);
+-	IOFixed ny = (IOFixed)(((int64_t)(y + fOffY) << 16) / fLogicalH);
++	/* Panel pixels -> the presented display rectangle (SweetFramebuffer.cpp). */
++	int64_t rnx = ((int64_t)(x + fOffX) << 16) / fLogicalW;
++	int64_t rny = ((int64_t)(y + fOffY) << 16) / fLogicalH;
++	if (rnx < 0) {
++		rnx = 0;
++	} else if (rnx > 0x10000) {
++		rnx = 0x10000;
++	}
++	if (rny < 0) {
++		rny = 0;
++	} else if (rny > 0x10000) {
++		rny = 0x10000;
++	}
++	IOFixed nx = (IOFixed)rnx;
++	IOFixed ny = (IOFixed)rny;
+ 	bool moved = down && (nx != fX[finger] || ny != fY[finger]);
+ 	if (was == down && !moved) {
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+ 	if (!was && down) {
+-		fEdge[finger] = x < SWEET_TOUCH_EDGE_PX || x > 1079 - SWEET_TOUCH_EDGE_PX ||
+-		    y < SWEET_TOUCH_EDGE_PX || y > 2399 - SWEET_TOUCH_EDGE_PX;
++		int32_t ex0 = (fOffX < 0) ? -fOffX : 0;
++		int32_t ex1 = (fOffX < 0 && -fOffX + (int32_t)fLogicalW - 1 < 1079) ?
++		    (-fOffX + (int32_t)fLogicalW - 1) : 1079;
++		int32_t ey0 = (fOffY < 0) ? -fOffY : 0;
++		int32_t ey1 = (fOffY < 0 && -fOffY + (int32_t)fLogicalH - 1 < 2399) ?
++		    (-fOffY + (int32_t)fLogicalH - 1) : 2399;
++		fEdge[finger] = x < ex0 + SWEET_TOUCH_EDGE_PX || x > ex1 - SWEET_TOUCH_EDGE_PX ||
++		    y < ey0 + SWEET_TOUCH_EDGE_PX || y > ey1 - SWEET_TOUCH_EDGE_PX;
+ 	}
+ 
+ 	collection = IOHIDEvent::digitizerEvent(now, 0, kIOHIDDigitizerTransducerTypeHand, false, 0, 0, 0);
