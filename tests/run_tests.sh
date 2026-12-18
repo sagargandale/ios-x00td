@@ -1254,6 +1254,14 @@ python3 tools/check_patch.py "$P205" -q \
 	--added-contains 'bsd/dev/sweet_cpufreq.c:0x20004AA8u'
 echo "ok   0205 boosts perfcl PLL beyond 599 MHz and tunes HS200 192 MHz with 50 MHz fallback"
 
+echo "== X00TD HS200/CPU v2: 0206 sets 1.4GHz default, 32KiB HFS verify, 100MHz fallback =="
+P206="xnu/patches/0206-x00td-hs200-32k-verify-1401mhz.patch"
+python3 tools/check_patch.py "$P206" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:x00td_verify_adma2_32k' \
+	--added-contains 'bsd/dev/santoni_sdhci.c:HS200 100 MHz' \
+	--added-contains 'bsd/dev/sweet_cpufreq.c:target_l = 73u'
+echo "ok   0206 defaults X00TD to 1.4 GHz and verifies 192/100 MHz HS200 on 32 KiB HFS data"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

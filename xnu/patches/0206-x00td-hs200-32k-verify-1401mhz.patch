@@ -1,0 +1,244 @@
+diff --git a/bsd/dev/santoni_sdhci.c b/bsd/dev/santoni_sdhci.c
+index 7bd54a2..c164c0a 100644
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -2228,7 +2228,7 @@ sdhci_take_over(void)
+ 	 * Name the build in the log. Matching a boot log to a patch by
+ 	 * guessing from its messages has already cost flash cycles.
+ 	 */
+-	printf("WHYRED SDHCI: driver 0205 (root \"%s\", writes %s; boot "
++	printf("WHYRED SDHCI: driver 0206 (root \"%s\", writes %s; boot "
+ 	    "args decide whether the HFS+ root comes from eMMC)\n",
+ 	    se.part, se.writable ? "enabled" : "read-only");
+ 
+@@ -3849,6 +3849,8 @@ x00td_dll_poll_ck_out(uint32_t want)
+ 	return ETIMEDOUT;
+ }
+ 
++static uint8_t x00td_hs_ref[64u * SDHCI_BLOCK];
++
+ static int
+ x00td_hs200_init_dll(void)
+ {
+@@ -3859,9 +3861,11 @@ x00td_hs200_init_dll(void)
+ 	if (cfg == 0u) {
+ 		cfg = 0x642cu;
+ 	}
++	hc_wr(CORE_DLL_CONFIG, hc_rd(CORE_DLL_CONFIG) & ~CORE_CK_OUT_EN);
++	hc_wr(CORE_DLL_CONFIG_2, cfg2 | CORE_DLL_CLK_DISABLE);
+ 	cfg |= CORE_DLL_RST | CORE_DLL_PDN | CORE_DLL_MCLK_FREQ_192M;
+ 	hc_wr(CORE_DLL_CONFIG, cfg);
+-	cfg2 = (cfg2 & ~(0xffu << 10)) | (mclk_freq << 10);
++	cfg2 = (hc_rd(CORE_DLL_CONFIG_2) & ~(0xffu << 10)) | (mclk_freq << 10);
+ 	hc_wr(CORE_DLL_CONFIG_2, cfg2);
+ 	delay(5);
+ 
+@@ -3965,7 +3969,29 @@ x00td_hs200_read_tuning_blk(uint32_t *out32)
+ }
+ 
+ static bool
+-x00td_try_hs200(const uint8_t *ref_lba0)
++x00td_verify_adma2_32k(uint32_t test_lba)
++{
++	void *bounce = (void *)(se.dma + DMA_BOUNCE);
++
++	memset(bounce, 0, sizeof(x00td_hs_ref));
++	dma_sync(sizeof(x00td_hs_ref), TRUE);
++	if (x00td_read_adma2(17, test_lba, 1, se.dma_pa + DMA_BOUNCE,
++	    x00td_adma_mode == 1, false) != 0 ||
++	    memcmp(x00td_hs_ref, bounce, SDHCI_BLOCK) != 0) {
++		return false;
++	}
++	memset(bounce, 0, sizeof(x00td_hs_ref));
++	dma_sync(sizeof(x00td_hs_ref), TRUE);
++	if (x00td_read_adma2(18, test_lba, 64u, se.dma_pa + DMA_BOUNCE,
++	    x00td_adma_mode == 1, false) != 0 ||
++	    memcmp(x00td_hs_ref, bounce, sizeof(x00td_hs_ref)) != 0) {
++		return false;
++	}
++	return true;
++}
++
++static bool
++x00td_try_hs200(uint32_t test_lba)
+ {
+ 	uint32_t hs200_on = 1u;
+ 	void *bounce = (void *)(se.dma + DMA_BOUNCE);
+@@ -3974,16 +4000,24 @@ x00td_try_hs200(const uint8_t *ref_lba0)
+ 	uint32_t saved_vs = hc_rd(CORE_VENDOR_SPEC);
+ 	uint32_t dev_type = 0;
+ 	uint8_t good[16];
+-	uint32_t ngood = 0;
+-	uint8_t last_good = 0;
++	uint32_t mask = 0u, ngood = 0u;
++	uint8_t last_good = 0u;
+ 	uint32_t tbuf[32];
+-	uint32_t best_start = 0, best_len = 0;
++	uint32_t best_start = 0u, best_len = 0u;
+ 	uint8_t best_phase;
+ 
+ 	PE_parse_boot_argn("x00tdhs200", &hs200_on, sizeof(hs200_on));
+ 	if (!hs200_on || x00td_adma_mode == 0) {
+ 		return false;
+ 	}
++	memset(bounce, 0, sizeof(x00td_hs_ref));
++	dma_sync(sizeof(x00td_hs_ref), TRUE);
++	if (x00td_read_adma2(18, test_lba, 64u, se.dma_pa + DMA_BOUNCE,
++	    x00td_adma_mode == 1, false) != 0) {
++		return false;
++	}
++	memcpy(x00td_hs_ref, bounce, sizeof(x00td_hs_ref));
++
+ 	if (sdhci_read_pio_once(8, 0, 1, bounce) != 0) {
+ 		return false;
+ 	}
+@@ -3999,23 +4033,28 @@ x00td_try_hs200(const uint8_t *ref_lba0)
+ 	    "HS_TIMING=2 (HS200)") != 0) {
+ 		return false;
+ 	}
++	if (hs200_on == 100u) {
++		goto try_100m;
++	}
++
+ 	hc_wr16(SDHCI_HOST_CONTROL2, (uint16_t)((saved_hc2 & ~0x0007u) | 0x0003u));
+ 	if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_192M]) != 0) {
+-		goto rollback;
++		goto try_100m;
+ 	}
+ 	hc_wr(CORE_VENDOR_SPEC, saved_vs & ~CORE_VS_CLK_PWRSAVE);
+ 	if (x00td_hs200_init_dll() != 0) {
+-		printf("WHYRED SDHCI: HS200 DLL failed to lock; rolling back\n");
+-		goto rollback;
++		printf("WHYRED SDHCI: HS200 192 MHz DLL failed to lock; trying 100 MHz\n");
++		goto try_100m;
+ 	}
+ 
+ 	for (uint8_t ph = 0; ph < 16u; ph++) {
+ 		if (x00td_hs200_set_phase(ph) != 0) {
+-			goto rollback;
++			goto try_100m;
+ 		}
+ 		if (x00td_hs200_read_tuning_blk(tbuf) == 0 &&
+ 		    memcmp(tbuf, x00td_tuning_blk_128, sizeof(tbuf)) == 0) {
+ 			good[ph] = 1u;
++			mask |= (1u << ph);
+ 			last_good = ph;
+ 			ngood++;
+ 		} else {
+@@ -4026,8 +4065,8 @@ x00td_try_hs200(const uint8_t *ref_lba0)
+ 		}
+ 	}
+ 	if (ngood == 0u) {
+-		printf("WHYRED SDHCI: HS200 no valid tuning phase; rolling back\n");
+-		goto rollback;
++		printf("WHYRED SDHCI: HS200 192 MHz no valid phase; trying 100 MHz\n");
++		goto try_100m;
+ 	}
+ 	for (uint32_t s = 0; s < 16u; s++) {
+ 		uint32_t len = 0;
+@@ -4048,27 +4087,38 @@ x00td_try_hs200(const uint8_t *ref_lba0)
+ 	}
+ 	best_phase = (uint8_t)((best_start + off) & 0xfu);
+ 	if (x00td_hs200_set_phase(best_phase) != 0) {
+-		goto rollback;
++		goto try_100m;
+ 	}
+ 	hc_wr(CORE_VENDOR_SPEC, saved_vs);
+ 
+-	memset(bounce, 0, 8u * SDHCI_BLOCK);
+-	dma_sync(8u * SDHCI_BLOCK, TRUE);
+-	if (x00td_read_adma2(17, 0, 1, se.dma_pa + DMA_BOUNCE,
+-	    x00td_adma_mode == 1, false) != 0 ||
+-	    memcmp(ref_lba0, bounce, SDHCI_BLOCK) != 0 ||
+-	    x00td_read_adma2(18, 0, 8, se.dma_pa + DMA_BOUNCE,
+-	    x00td_adma_mode == 1, false) != 0 ||
+-	    memcmp(ref_lba0, bounce, SDHCI_BLOCK) != 0) {
+-		printf("WHYRED SDHCI: HS200 192 MHz ADMA2 verify failed; "
+-		    "rolling back\n");
+-		goto rollback;
++	if (x00td_verify_adma2_32k(test_lba)) {
++		printf("WHYRED SDHCI: HS200 192 MHz tuned (phase %u, %u/16 mask=0x%04x, "
++		    "DLL=0x%08x STS=0x%08x) + 32KiB ADMA2 verified\n",
++		    best_phase, ngood, mask, hc_rd(CORE_DLL_CONFIG),
++		    hc_rd(CORE_DLL_STATUS));
++		return true;
++	}
++	printf("WHYRED SDHCI: HS200 192 MHz 32KiB ADMA2 verify failed "
++	    "(mask=0x%04x phase=%u); trying 100 MHz\n", mask, best_phase);
++
++try_100m:
++	sdhci_recover(false);
++	hc_wr16(SDHCI_HOST_CONTROL2, saved_hc2);
++	hc_wr8(SDHCI_HOST_CONTROL, saved_hc);
++	hc_wr(CORE_VENDOR_SPEC, saved_vs);
++	hc_wr(CORE_DLL_CONFIG,
++	    (hc_rd(CORE_DLL_CONFIG) | CORE_DLL_RST | CORE_DLL_PDN) &
++	    ~CORE_CK_OUT_EN);
++	if (sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_100M]) == 0) {
++		sdhci_clock_output();
++		if (x00td_verify_adma2_32k(test_lba)) {
++			printf("WHYRED SDHCI: HS200 100 MHz + 32KiB ADMA2 verified\n");
++			return true;
++		}
++		printf("WHYRED SDHCI: HS200 100 MHz 32KiB ADMA2 verify failed; "
++		    "rolling back to 50 MHz\n");
+ 	}
+-	printf("WHYRED SDHCI: HS200 192 MHz tuned (phase %u, %u/16 good) "
+-	    "+ ADMA2 verified\n", best_phase, ngood);
+-	return true;
+ 
+-rollback:
+ 	sdhci_recover(false);
+ 	(void)sdhci_gcc_set_apps(&santoni_gcc_rates[SANTONI_GCC_RATE_50M]);
+ 	hc_wr16(SDHCI_HOST_CONTROL2, saved_hc2);
+@@ -4080,6 +4130,7 @@ rollback:
+ 	sdhci_clock_output();
+ 	(void)sdhci_switch_ext_csd(185, 1, SDHCI_CTRL_HISPD, 0,
+ 	    "HS200 rollback HS");
++	(void)x00td_verify_adma2_32k(test_lba);
+ 	return false;
+ }
+ #endif
+@@ -4916,8 +4967,6 @@ santoni_sdhci_init(void)
+ 			if (x00td_adma_mode == 0) {
+ 				printf("WHYRED SDHCI: ADMA2 self-test failed; "
+ 				    "keeping PIO\n");
+-			} else {
+-				(void)x00td_try_hs200(ref);
+ 			}
+ 		}
+ 	}
+@@ -4926,6 +4975,11 @@ santoni_sdhci_init(void)
+ 		stage = "GPT partition";
+ 		error = santoni_sdhci_find_partition(se.part);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (!error && x00td_adma_mode != 0 && se.nblocks > 128u) {
++		(void)x00td_try_hs200((uint32_t)se.first_block + 2u);
++	}
++#endif
+ 	lck_mtx_unlock(&santoni_sdhci_lock);
+ 	if (error) {
+ 		/*
+@@ -5184,7 +5238,8 @@ santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
+ 	for (;;) {
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 		static uint32_t stats_tick;
+-		(void)tsleep(&santoni_log_chan, PZERO, "santonilog", 10 * hz);
++		(void)tsleep(&santoni_log_chan, PZERO, "santonilog",
++		    first_flush ? (10 * hz) : (hz / 4));
+ 		if ((stats_tick++ % 3u) == 0) {
+ 			x00td_sdhci_print_stats();
+ 		}
+diff --git a/bsd/dev/sweet_cpufreq.c b/bsd/dev/sweet_cpufreq.c
+--- a/bsd/dev/sweet_cpufreq.c
++++ b/bsd/dev/sweet_cpufreq.c
+@@ -82,7 +82,7 @@
+ 	uint32_t cfg_rcg = perf_rcg ? *(volatile uint32_t *)(perf_rcg + 0x54u) : 0u;
+ 	uint32_t saw_sts = perf_saw ? *(volatile uint32_t *)(perf_saw + 0xc18u) : 0u;
+ 	uint32_t mv = saw_sts & 0xfffu;
+-	uint32_t target_l = 58u; /* 1113.6 MHz conservative default */
++	uint32_t target_l = 73u; /* 1401.6 MHz proven default on X00TD */
+ 	uint32_t locked = 0u;
+ 
+ 	if (PE_parse_boot_argn("x00tdcpul", &target_l, sizeof(target_l))) {
