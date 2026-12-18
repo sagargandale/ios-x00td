@@ -4750,9 +4750,11 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
 - **Verified (`0209`, `44b5213`, CI `50247839534` `success`)**:
   - `boot28` (`sweetfb_native=0 sweetfb_scale=1 sweetkeys=1`): Apple logo rendered cleanly, then hit `SWEET EARLY PANIC: Unhandled implementation specific error` right after `bsd_autoconf: calling kminit`. Inferred cause: `x00td_keys_init()` reading SPMI arbiter/config MMIO (`0x0800f000`/`0x0800a000`).
   - `boot29` (`sweetfb_native=0 sweetfb_scale=1 sweetkeys=0`, `images/local-0209/shim-boot-0209-statusbar.img`): Booted cleanly to Settings & Control Center with real iOS status bar (`4:05` + battery) and working full-screen touch (red `rdar://45025538` gone). Stretching `1125x2436` (`19.5:9`) edge-to-edge into `1080x2160` (`18:9`) left ~8.3% horizontal wide look and nearest-neighbor jagged edges.
-- **Implemented (`0210`, pending CI & device test)**:
-  - `0210-x00td-uniform-bilinear-scaling.patch`: Added `sweetfb_aspect` (default `1` on X00TD -> uniform `998x2160` centered at `x=41` with `41 px` black borders, `sweetfb_aspect=0` restores edge-to-edge) and 8-bit fixed-point SWAR bilinear filtering (`sweet_lerp32`) in `SweetFramebuffer.cpp`, with matching touch X bounds/edge detection and `[0, 1]` clamping in `SweetHID.cpp`.
+- **Verified (`0210`, `5e949a8`, CI `50269530832` `success`)**:
+  - `boot30` (`images/local-0210/shim-boot-0210-scaling.img`, `sweetfb_aspect=1 sweetkeys=0`): `998x2160` centered cleanly without stretching, but user prefers avoiding the `41 px` black side bars.
+- **Implemented (`0211`, pending CI & device test)**:
+  - `0211-x00td-canvas-1125x2250.patch`: Added `sweetfb_w` / `sweetfb_h` boot-args (defaulting to `1125 x 2250` on X00TD, an exact `18:9` aspect match for `1080 x 2160` with `0` black bars and `0%` stretch, overridable via `sweetfb_h=2436 sweetfb_aspect=0` if UIKit requires `2436` for status bar metrics).
 - **Next / Unfinished**:
-  - Test `0210` uniform bilinear scaling + aligned touch on device (packed with `sweetkeys=0`).
+  - Test `0211` `1125x2250` edge-to-edge uniform scaling on device (`sweetkeys=0`), falling back to `sweetfb_h=2436 sweetfb_aspect=0` if `rdar://45025538` reappears.
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.

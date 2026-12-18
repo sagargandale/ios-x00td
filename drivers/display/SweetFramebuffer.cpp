@@ -333,18 +333,28 @@ AppleCLCD::start(IOService *provider)
 		return false;
 	}
 	int native = 0, scale = 0, aspect = 0;
+	uint32_t logW = SWEET_FB_LOGICAL_W, logH = SWEET_FB_LOGICAL_H;
 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
 #if defined(ARM64_BOARD_CONFIG_X00TD)
 	scale = !native;
 	aspect = 1;
+	logH = 2250;                    /* 18:9 exact match for 1080x2160 at 375 pt width */
 #endif
 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
 	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
+	PE_parse_boot_argn("sweetfb_w", &logW, sizeof(logW));
+	PE_parse_boot_argn("sweetfb_h", &logH, sizeof(logH));
+	if (logW == 0 || logW > 2048) {
+		logW = SWEET_FB_LOGICAL_W;
+	}
+	if (logH == 0 || logH > 4096) {
+		logH = SWEET_FB_LOGICAL_H;
+	}
 	fLogicalW = fWidth;
 	fLogicalH = fHeight;
-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
-		fLogicalW = SWEET_FB_LOGICAL_W;
-		fLogicalH = SWEET_FB_LOGICAL_H;
+	if (!native && fWidth <= logW && fHeight <= logH) {
+		fLogicalW = logW;
+		fLogicalH = logH;
 	}
 	fScale = (scale != 0 && (fLogicalW != fWidth || fLogicalH != fHeight) &&
 	    fWidth <= 2048 && fHeight <= 4096);

@@ -1296,6 +1296,14 @@ python3 tools/check_patch.py "$P210" -q \
 	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:sweetfb_aspect'
 echo "ok   0210 uniform aspect-preserving bilinear scaling and aligned touch bounds"
 
+echo "== X00TD 18:9 Canvas: 0211 adds sweetfb_w/sweetfb_h defaulting to 1125x2250 =="
+P211="xnu/patches/0211-x00td-canvas-1125x2250.patch"
+python3 tools/check_patch.py "$P211" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweetfb_h' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:2250' \
+	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:sweetfb_h'
+echo "ok   0211 adds configurable 18:9 1125x2250 logical canvas for zero stretch/bars"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

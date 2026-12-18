@@ -1,0 +1,87 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -333,18 +333,28 @@ AppleCLCD::start(IOService *provider)
+ 		return false;
+ 	}
+ 	int native = 0, scale = 0, aspect = 0;
++	uint32_t logW = SWEET_FB_LOGICAL_W, logH = SWEET_FB_LOGICAL_H;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 	scale = !native;
+ 	aspect = 1;
++	logH = 2250;                    /* 18:9 exact match for 1080x2160 at 375 pt width */
+ #endif
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
+ 	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
++	PE_parse_boot_argn("sweetfb_w", &logW, sizeof(logW));
++	PE_parse_boot_argn("sweetfb_h", &logH, sizeof(logH));
++	if (logW == 0 || logW > 2048) {
++		logW = SWEET_FB_LOGICAL_W;
++	}
++	if (logH == 0 || logH > 4096) {
++		logH = SWEET_FB_LOGICAL_H;
++	}
+ 	fLogicalW = fWidth;
+ 	fLogicalH = fHeight;
+-	if (!native && fWidth <= SWEET_FB_LOGICAL_W && fHeight <= SWEET_FB_LOGICAL_H) {
+-		fLogicalW = SWEET_FB_LOGICAL_W;
+-		fLogicalH = SWEET_FB_LOGICAL_H;
++	if (!native && fWidth <= logW && fHeight <= logH) {
++		fLogicalW = logW;
++		fLogicalH = logH;
+ 	}
+ 	fScale = (scale != 0 && (fLogicalW != fWidth || fLogicalH != fHeight) &&
+ 	    fWidth <= 2048 && fHeight <= 4096);
+--- a/iokit/Kernel/arm/hid/SweetHID.cpp
++++ b/iokit/Kernel/arm/hid/SweetHID.cpp
+@@ -438,13 +438,23 @@ SweetHIDTouch::start(IOService *provider)
+ 		return false;
+ 	}
+ 	int native = 0, scale = 0, aspect = 0;
++	uint32_t logW = 1125, logH = 2436;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 	scale = !native;
+ 	aspect = 1;
++	logH = 2250;
+ #endif
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
+ 	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
++	PE_parse_boot_argn("sweetfb_w", &logW, sizeof(logW));
++	PE_parse_boot_argn("sweetfb_h", &logH, sizeof(logH));
++	if (logW == 0 || logW > 2048) {
++		logW = 1125;
++	}
++	if (logH == 0 || logH > 4096) {
++		logH = 2436;
++	}
+ 	if (scale) {
+ 		uint32_t panW = 1080, panH = 2400;
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+@@ -452,12 +462,12 @@ SweetHIDTouch::start(IOService *provider)
+ #endif
+ 		uint32_t outW = panW, outH = panH, outX = 0, outY = 0;
+ 		if (aspect != 0) {
+-			if ((uint64_t)panW * 2436u > (uint64_t)panH * 1125u) {
++			if ((uint64_t)panW * logH > (uint64_t)panH * logW) {
+ 				outH = panH;
+-				outW = (uint32_t)(((uint64_t)panH * 1125u + 1218u) / 2436u);
++				outW = (uint32_t)(((uint64_t)panH * logW + logH / 2) / logH);
+ 			} else {
+ 				outW = panW;
+-				outH = (uint32_t)(((uint64_t)panW * 2436u + 562u) / 1125u);
++				outH = (uint32_t)(((uint64_t)panW * logH + logW / 2) / logW);
+ 			}
+ 			if (outW > panW) {
+ 				outW = panW;
+@@ -473,8 +483,8 @@ SweetHIDTouch::start(IOService *provider)
+ 		fOffY = -(int32_t)(((uint64_t)outY * 2400u + panH / 2) / panH);
+ 		fLogicalH = (int32_t)(((uint64_t)outH * 2400u + panH / 2) / panH);
+ 	} else {
+-		fLogicalW = native ? 1080 : 1125;
+-		fLogicalH = native ? 2400 : 2436;
++		fLogicalW = native ? 1080 : (int32_t)logW;
++		fLogicalH = native ? 2400 : (int32_t)logH;
+ 		fOffX = ((fLogicalW - 1080) / 2) & ~3;           /* as SweetFramebuffer.cpp */
+ 		fOffY = (fLogicalH - 2400) / 2;
+ 	}
