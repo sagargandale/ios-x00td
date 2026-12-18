@@ -1,0 +1,121 @@
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -98,7 +98,7 @@
+ #endif
+ 
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-#define TOUCH_I2C_DELAY_US	2	/* ~250 kHz bit-bang for responsive DSX reads */
++#define TOUCH_I2C_DELAY_US	3	/* ~166 kHz true busy-spin bit-bang for X00TD */
+ #else
+ #define TOUCH_I2C_DELAY_US	10	/* half a bit, ~50 kHz: the internal
+ 					 * pull-up makes the edges slow */
+@@ -190,11 +190,36 @@
+  */
+ #define TOUCH_LINE_WAIT_US	2000
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++/*
++ * On X00TD cpu_idle_latency is 0, so XNU's delay() calls thread_block() when
++ * interrupts are enabled (~milliseconds per call instead of microseconds).
++ * Spin against mach_absolute_time() directly for sub-millisecond I2C timing.
++ */
++static void
++bb_spin_us(unsigned us)
++{
++	uint64_t span, end;
++
++	nanoseconds_to_absolutetime((uint64_t)us * 1000ULL, &span);
++	end = mach_absolute_time() + span;
++	while (mach_absolute_time() < end) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++}
++
+ static void
+ bb_delay(void)
+ {
++	bb_spin_us(TOUCH_I2C_DELAY_US);
++}
++#else
++static void
++bb_delay(void)
++{
+ 	delay(TOUCH_I2C_DELAY_US);
+ }
++#endif
+ 
+ static void
+ sda_low(void)
+@@ -208,6 +233,40 @@
+ 	pin_out(&touch_scl, 0);
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static int
++pin_wait_high(struct touch_pin *p)
++{
++	uint64_t span, end;
++
++	pin_in(p);
++	if (pin_read(p)) {
++		return 1;
++	}
++	nanoseconds_to_absolutetime((uint64_t)TOUCH_LINE_WAIT_US * 1000ULL,
++	    &span);
++	end = mach_absolute_time() + span;
++	while (mach_absolute_time() < end) {
++		if (pin_read(p)) {
++			return 1;
++		}
++		__asm__ volatile("yield" ::: "memory");
++	}
++	return pin_read(p);
++}
++
++static int
++sda_release(void)
++{
++	return pin_wait_high(&touch_sda);
++}
++
++static int
++scl_release(void)
++{
++	return pin_wait_high(&touch_scl);
++}
++#else
+ static int
+ sda_release(void)
+ {
+@@ -237,6 +296,7 @@
+ 	}
+ 	return 0;
+ }
++#endif
+ 
+ static void
+ i2c_start(void)
+@@ -1079,11 +1139,13 @@
+ 		}
+ 
+ 		if (irq_low || any_down || (ticks++ % 4u) == 0) {
++			uint8_t read_nf = (irq_low || any_down) ? nf : 1u;
++
+ 			if (irq_low && x00td_dsx.found_f01) {
+ 				uint8_t st_dummy[2];
+ 				(void)dsx_read(DSX_ADDR, x00td_dsx.f01_data, st_dummy, 2);
+ 			}
+-			if (dsx_read(DSX_ADDR, data_reg, buf, (int)(nf * 8u)) != 0) {
++			if (dsx_read(DSX_ADDR, data_reg, buf, (int)(read_nf * 8u)) != 0) {
+ 				total_errs++;
+ 				consec_errs++;
+ 				if (consec_errs == 1u || (total_errs % 50u) == 0u) {
+@@ -1116,7 +1178,7 @@
+ 				printf("X00TD TOUCH: pkt %02x %02x %02x %02x %02x %02x %02x %02x\n",
+ 				    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+ 			}
+-			for (uint8_t fi = 0; fi < nf; fi++) {
++			for (uint8_t fi = 0; fi < read_nf; fi++) {
+ 				const uint8_t *rec = &buf[fi * 8u];
+ 				uint8_t obj = rec[0] & 0x07u;
+ 

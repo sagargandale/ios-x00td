@@ -1271,6 +1271,14 @@ python3 tools/check_patch.py "$P207" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:dsx_cur_page'
 echo "ok   0207 derives F01 ctrl/intr from PDT, caches page, adds heartbeat and multi-touch lift fix"
 
+echo "== X00TD touch v4: 0208 spins bb_delay/pin_wait_high via mach_absolute_time =="
+P208="xnu/patches/0208-x00td-touch-spin-udelay-and-fast-poll.patch"
+python3 tools/check_patch.py "$P208" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:bb_spin_us' \
+	--added-contains 'bsd/dev/santoni_touch.c:pin_wait_high' \
+	--added-contains 'bsd/dev/santoni_touch.c:read_nf'
+echo "ok   0208 replaces blocking delay() in X00TD I2C bit-bang with mach_absolute_time spin"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

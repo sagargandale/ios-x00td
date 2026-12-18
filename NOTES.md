@@ -4740,6 +4740,11 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
 
 ### Unfinished / Next Verification
 
-1. Capture `0207` `SANTONILOG1` boot log (`sweetlog=1 sweettouch=1`) confirming: `ack 0x70`, `F01 status before/after`, `f12 max/ctrl28/data1`, `polling thread started`, `heartbeat`, `pkt`, `down x=`.
-2. If physical touch still struggles to unlock, boot with synthetic swipe `sweetouchtest=5` (`0183`) to isolate `SweetHIDTouch`/SpringBoard vs DSX timing.
-3. Verify CI build/log via GitHub REST API (not `gh`, per `AGENTS.md`).
+- `7f0f7e1` (`0207`, CI `50239920125`): `boot25` (`dumps/xnu_boot25_full.txt`) booted with `sweettouch=1 sweetlog=1`.
+  - **Observed**: Dynamic F01/F12 PDT config worked cleanly (`ack 0x70`, `F01 status before [0x0004]=0x81`, `F01 status after [0x0004]=0x00 (unconfigured=0)`, `f12 max_x 1079 max_y 2159`, `polling thread started (data1 0x0006 max 1079/2159 nf=5)`). Touch events fired at `L2768` (`down at 659,2181`) and `L2850` (`up at 121,1867`), and `L2872` (`down at 642,2064`) -> `L2882` (`up at 642,2064`), confirming lift-at-last-coord fixed the `(0,0)` jump.
+  - **Observed bottleneck**: Zero `heartbeat` lines appeared between `L297` (`+50 s`) and `L2901` (`+200 s`), and a single touch swipe spanned multiple seconds (`~1–3 s` per `dsx_read`). Because `cdp->cpu_idle_latency` is `0` on `X00TD` (`osfmk/arm64/cpu.c:802` / no `powergate_latency` from `SweetCPU`), `ml_delay_should_spin()` returns `FALSE` and every `delay(1)`/`delay(2)` inside `bb_delay()`, `sda_release()`, and `scl_release()` called `assert_wait_deadline` + `thread_block()`. Also, lock screen home/unlock swipes in `SweetHIDTouch` (`0071`/`0183`) require starting inside `y_hid > 2351` (`y_raw >= 2117`) to set `kIOHIDDigitizerEventFromEdgeTip`.
+- **Implemented in `0208-x00td-touch-spin-udelay-and-fast-poll.patch`**:
+  - Replaced `delay()` inside `bb_delay()`, `sda_release()`, and `scl_release()` on `X00TD` with busy-spin helpers (`bb_spin_us`, `pin_wait_high`) using `mach_absolute_time()` + `nanoseconds_to_absolutetime()`, at `TOUCH_I2C_DELAY_US = 3` (`~166 kHz`).
+  - Idle polls read 1 finger (`8` bytes); `irq_low || any_down` reads all `nf * 8` bytes.
+- Next:
+  1. Capture `0208` `SANTONILOG1` boot log verifying `heartbeat` prints every ~2s and swipe responsiveness; also test synthetic swipe (`sweetouchtest=5`) if needed to confirm `SweetHIDTouch` -> `SpringBoard` unlock.
