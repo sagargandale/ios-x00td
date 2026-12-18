@@ -31,7 +31,10 @@ DRIVERS = {
         "iokit/Kernel/arm/SweetFramebuffer.cpp",
         "iokit/Kernel/arm/SweetSurface.cpp",
     ],
-    "touch": ["bsd/dev/sweet_touch.c"],
+    "touch": [
+        "bsd/dev/sweet_touch.c",
+        "bsd/dev/santoni_touch.c",
+    ],
     "wifi": ["iokit/Kernel/arm/TopazModem.cpp"],
     "power": [
         "iokit/Kernel/arm/SweetBattery.cpp",

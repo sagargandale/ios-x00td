@@ -4696,3 +4696,50 @@ main blocker, but each one has already cost a cycle once.
    wait. Keep fixes in `tools/touch-cycle.sh`; the scratch copy is disposable.
 7. `sweetouchwait` defaults to 15 s of panel hold on every boot. Fine for the
    diag image, but remember it when timing a cycle by hand.
+
+## X00TD (SDM636, Asus Zenfone Max Pro M1)
+
+Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped onto 1080x2400 virtual canvas), branching `fork/x00td`.
+
+### Hardware & Bring-up Facts (Observed)
+
+- **Boot / Fastboot**: `Volume Down` hardware button is broken on the test unit; `Volume Up + Power` enters Fastboot. `fastboot boot` is unsupported on `X00TD`. Kernel images (and TWRP when needed) are flashed only to `boot` (`mmcblk0p12`); `system` (`mmcblk0p13`) holds the `SANTONILOG1` persistent ring (`8193` sectors). `misc` and `recovery` must stay untouched.
+- **CPU PLL (`perfcl_pll` `0x17816000` / `apcs_rcgr` `0x17811050`)**: Boots at `~599 MHz` (`L=31`). Switching to `x00tdcpul=73` (`1401 MHz`) and `x00tdcpul=91` (`1747 MHz`) succeeded and reduced kernel/userspace boot time dramatically.
+- **eMMC (`sdcc1`)**: `50 MHz` ADMA2 works reliably. `192 MHz HS200` passed small LBA checks but hit `mount[3] exited 1` on `boot17`; adding `CORE_DLL_CLOCK_DISABLE` reset + `100 MHz HS200` fallback (`x00tdhs200=100`) and 32 KiB HFSX `userdata` verify (`0206`) succeeded with measured read throughput ~71 MiB/s (`dumps/xnu_boot21_full.txt`).
+- **Touch controller**: Synaptics DSX at I2C `0x70` bit-banged on GPIO `14` (SDA) / GPIO `15` (SCL) in the `NORTH` TLMM tile (`GPIO 10..15` belong to NORTH; GPIO `0..9` belong to SOUTH).
+- **Driver mirror**: `tools/extract_drivers.py` now includes `bsd/dev/santoni_touch.c` -> `drivers/touch/santoni_touch.c` so the real X00TD driver is mirrored alongside `whyred`/`sweet`.
+
+### Verified Milestones & Boot Timings (2026-12-17 .. 2026-12-18)
+
+- `b255d69` (`0204`): 64-bit ADMA2 + PLL probe (`CI 50063038073` succeeded).
+- `53e31e5` (`0205`): Gold `perfcl_pll` boost + HS200 `192 MHz` (`CI 50225150040` succeeded).
+  - `boot18` (`x00tdhs200=0`, `1113 MHz`): Lock Screen in `2m 20s` (`dumps/xnu_boot18_full.txt`).
+  - `boot19` (`x00tdcpul=73`, `1401 MHz`, `50 MHz ADMA2`): Lock Screen in `2m 11s`.
+- `8a740a5` (`0206`): Default `1401 MHz` (`target_l = 73u`), `100 MHz HS200` fallback, 32 KiB HFSX verify (`CI 50229173501` succeeded).
+  - `boot21` (`x00tdhs200=100`, `1401 MHz`, `sweetlog=1`): Lock Screen in `1m 47s`; HS200 `100 MHz` + 32 KiB ADMA2 verified (`72520 KiB/s`, `dumps/xnu_boot21_full.txt`).
+  - `boot22` (`x00tdhs200=100`, `1401 MHz`, `sweetlog=0`): Lock Screen in `1m 44s`.
+  - `boot23` (`x00tdcpul=91`, `1747 MHz`, `x00tdhs200=100`, `sweetlog=0`): Lock Screen in `1m 40s`.
+  - `boot24` (`sweettouch=1 sweetlog=1 x00tdcpul=91 x00tdhs200=100`): Lock Screen in `1m 50s`. Touch worked visually on iOS 16 Lock Screen (opened `"ADD NEW"` lock screen wallpaper customizer), but response was slow and swipe-to-unlock could not complete.
+
+### Touch Bring-up & `0207` Changes
+
+**Observations on `0201`/`0202` (`boot24`) vs controller path**:
+1. On finger lift, `0201` called `sweet_hid_touch(0, 0, 0, 0)`, moving `SweetHIDTouch`'s parent `(nx, ny)` to `(0, 0)` on release.
+2. `0201`/`0202` hardcoded F01 register addresses (`0x0004`, `0x000d`, `0x000e`, `|= 0x07`) instead of deriving F01 ctrl/data bases and the F12 interrupt mask from the PDT.
+3. Every register read/write issued a redundant `0xff <page>` transaction, the I2C bit-bang delay was `10 us`, and polling ran at `12 ms` (`48 ms` idle).
+
+**Inferences (needs next boot verification)**:
+- Lifting at `(0, 0)` and slow `10 us` bit-bang + page-select overhead caused gestures to look sluggish / trigger long-press instead of a clean swipe-up unlock.
+
+**Implemented in `0207-x00td-touch-pdt-heartbeat-and-swipe.patch`**:
+- Derived `f01_ctrl`, `f01_data`, and `f12_intr_mask` dynamically from the PDT in `struct dsx_funcs`; set F01 ctrl0 (`0x80 | 0x04`), logged F01 status before/after (`unconfigured` check).
+- Cached `dsx_cur_page` to skip redundant `0xff <page>` writes; reduced `TOUCH_I2C_DELAY_US` (`2 us`, ~250 kHz) and poll interval (`8 ms`); added `~2 s` heartbeat log (`irq`, `b0`, `f01`, `errs`, `consec`, `down`).
+- Added consecutive error recovery (`>= 10` errors -> release down fingers, bus clear, reset, re-identify, re-enable reporting).
+- Updated `x00td_touch_thread` to report up to 5 fingers (`nf`) via `sweet_hid_touch` and lift each finger at its last `(f_hx[fi], f_hy[fi])`.
+- Fixed `WHYRED_TLMM_SOUTH` comment (`GPIO 0..9; GPIO 10..15 are NORTH`) and refreshed `drivers/touch/santoni_touch.c`.
+
+### Unfinished / Next Verification
+
+1. Capture `0207` `SANTONILOG1` boot log (`sweetlog=1 sweettouch=1`) confirming: `ack 0x70`, `F01 status before/after`, `f12 max/ctrl28/data1`, `polling thread started`, `heartbeat`, `pkt`, `down x=`.
+2. If physical touch still struggles to unlock, boot with synthetic swipe `sweetouchtest=5` (`0183`) to isolate `SweetHIDTouch`/SpringBoard vs DSX timing.
+3. Verify CI build/log via GitHub REST API (not `gh`, per `AGENTS.md`).

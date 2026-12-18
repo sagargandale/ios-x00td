@@ -1262,6 +1262,15 @@ python3 tools/check_patch.py "$P206" -q \
 	--added-contains 'bsd/dev/sweet_cpufreq.c:target_l = 73u'
 echo "ok   0206 defaults X00TD to 1.4 GHz and verifies 192/100 MHz HS200 on 32 KiB HFS data"
 
+echo "== X00TD touch v3: 0207 uses PDT F01 regs, heartbeat, reset recovery, 5-finger HID =="
+P207="xnu/patches/0207-x00td-touch-pdt-heartbeat-and-swipe.patch"
+python3 tools/check_patch.py "$P207" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:f01_ctrl' \
+	--added-contains 'bsd/dev/santoni_touch.c:f12_intr_mask' \
+	--added-contains 'bsd/dev/santoni_touch.c:heartbeat' \
+	--added-contains 'bsd/dev/santoni_touch.c:dsx_cur_page'
+echo "ok   0207 derives F01 ctrl/intr from PDT, caches page, adds heartbeat and multi-touch lift fix"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

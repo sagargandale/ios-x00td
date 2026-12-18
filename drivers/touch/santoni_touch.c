@@ -20,6 +20,9 @@
  *
  * Boot-args:
  *   sweetouchi2c=1    enable the probe
+ *   sweeti2c=1        after the bit-bang scan, bring up the BLSP1 QUP1
+ *                     hardware master (bsd/dev/sweet_i2c.c) and read the
+ *                     DSX through it instead of bit-banging
  *   sweetouchreset=1  drive reset (GPIO 66) low for 10 ms and high for
  *                     60 ms before the scan; use it only in the boot that
  *                     asks whether the bootloader hand-off left the
@@ -50,6 +53,9 @@
 #include <sys/systm.h>
 #include <sys/errno.h>
 #include <kern/clock.h>
+#include <sys/kernel.h>
+#include <kern/thread.h>
+#include <kern/sched_prim.h>
 #include <machine/machine_routines.h>
 #include <pexpert/pexpert.h>
 #include <vm/memory_types.h>
@@ -58,10 +64,19 @@
 /* osfmk/arm/machine_routines.h, not exported to the BSD layer */
 extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
     uint32_t flags);
+
+/*
+ * bsd/dev/sweet_i2c.c: the BLSP1 QUP1 hardware master. The bit-bang below
+ * cannot make the DSX take a register address, so when sweeti2c=1 the probe
+ * hands the same transactions to the QUP after the address scan.
+ */
+extern int sweet_i2c_init(void);
+extern int sweet_i2c_xfer(uint8_t addr, const uint8_t *w, int wl, uint8_t *r,
+    int rl);
 extern void sweet_hid_touch(int finger, int down, int x, int y);
 
 #define WHYRED_TLMM_BASE	0x03000000ULL	/* vendor DTS: pinctrl@03000000 */
-#define WHYRED_TLMM_SOUTH	0x00100000u	/* GPIO 0..15 */
+#define WHYRED_TLMM_SOUTH	0x00100000u	/* GPIO 0..9 (GPIO 10..15 are NORTH) */
 #define WHYRED_TLMM_NORTH	0x00900000u	/* GPIO 66..67 */
 
 #define TLMM_REG_SIZE		0x1000u
@@ -69,13 +84,25 @@ extern void sweet_hid_touch(int finger, int down, int x, int y);
 #define TLMM_IO			0x004u
 #define TLMM_OE			(1u << 9)
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+/* X00TD (SDM636): Synaptics DSX at 0x70 on i2c@c178000 (GPIO 14/15, NORTH). */
+#define WHYRED_SDA		14
+#define WHYRED_SCL		15
+#define WHYRED_RST		66
+#define WHYRED_IRQ		67
+#else
 #define WHYRED_SDA		2
 #define WHYRED_SCL		3
 #define WHYRED_RST		66
 #define WHYRED_IRQ		67
+#endif
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define TOUCH_I2C_DELAY_US	2	/* ~250 kHz bit-bang for responsive DSX reads */
+#else
 #define TOUCH_I2C_DELAY_US	10	/* half a bit, ~50 kHz: the internal
 					 * pull-up makes the edges slow */
+#endif
 
 static inline uint32_t
 tlmm_rd(vm_offset_t addr)
@@ -384,7 +411,11 @@ nvt_read(uint8_t addr, uint8_t page, uint8_t reg, uint8_t *buf, int len)
  * F01 is not guaranteed to be the 0x00E9 entry: on this panel 0x00E9 is F34
  * and F01 sits at 0x00E3.
  */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define DSX_ADDR		0x70
+#else
 #define DSX_ADDR		0x20
+#endif
 #define DSX_PDT_START		0x00e9
 #define DSX_PDT_END		0x00d0
 #define DSX_PDT_ENTRY_SIZE	0x0006
@@ -392,38 +423,161 @@ nvt_read(uint8_t addr, uint8_t page, uint8_t reg, uint8_t *buf, int len)
 #define DSX_PRODUCT_ID_OFFSET	11
 #define DSX_PRODUCT_ID_SIZE	10
 
+/*
+ * Every framing we can build for "read register <reg>" leaves the same trace
+ * in the 0187/0188 logs: the bytes look like a coherent page descriptor table
+ * but the requested address is ignored (0x00e9 -> 27 00 09 00 21 34, the entry
+ * that lives at 0x00e9, then 0x00e9 again -> the next six bytes). The chip
+ * only ever streams from wherever its pointer happens to be, so the address
+ * phase never lands.
+ *
+ * That leaves the framing itself as the suspect, and there are two variants
+ * nobody has tried: a 16-bit address sent little endian, and the page select
+ * and the address in one write. This table enumerates all of them; 0189 tries
+ * each against the one fact we know for certain - the page descriptor table
+ * starts at 0x00e9 with the F34 entry 27 00 09 00 21 34 - and keeps the first
+ * framing that returns it twice in a row.
+ */
+enum dsx_frame {
+	DFRAME_PAGE_A1,		/* 0xFF page, stop; address byte, restart */
+	DFRAME_PAGE_A1_COMB,	/* 0xFF page address, one write, restart */
+	DFRAME_PAGE_A2_BE,	/* page; 16-bit address, big endian */
+	DFRAME_PAGE_A2_LE,	/* page; 16-bit address, little endian */
+	DFRAME_A1,		/* address byte, no page select */
+	DFRAME_A2_BE,		/* 16-bit address, big endian, no page */
+	DFRAME_A2_LE,		/* 16-bit address, little endian, no page */
+	DFRAME_COUNT
+};
+
+static const char *dsx_frame_name[DFRAME_COUNT] = {
+	"page|a1", "page+a1", "page|a2be", "page|a2le",
+	"a1", "a2be", "a2le",
+};
+
+/* The vendor driver's framing until the self test says otherwise. */
+static int dsx_frame = DFRAME_PAGE_A1;
+
+/* Nonzero once the QUP1 master owns the bus; all DSX reads then use it. */
+static int dsx_qup;
+
+/*
+ * The same seven framings, built as QUP transactions. Each /page/ prefix is a
+ * separate write transaction with a real stop; the address phase and the read
+ * are one write-without-stop followed by a read-with-stop, which is the
+ * repeated start the DSX asks for and the one thing the bit-bang cannot get
+ * right. A failed write returns before the read so a NACK names the phase.
+ */
 static int
-dsx_read_ex(uint8_t addr, uint16_t reg, uint8_t *buf, int len,
-    int use_page, int addr_bytes)
+dsx_read_q(uint8_t addr, uint16_t reg, uint8_t *buf, int len, int frame)
 {
+	uint8_t p[3], w[3];
+	uint8_t hi = (uint8_t)((reg >> 8) & 0xff);
+	uint8_t lo = (uint8_t)(reg & 0xff);
+	int wl, rc;
+
+	if (frame == DFRAME_PAGE_A1 || frame == DFRAME_PAGE_A2_BE ||
+	    frame == DFRAME_PAGE_A2_LE) {
+		p[0] = 0xff;
+		p[1] = hi;
+		rc = sweet_i2c_xfer(addr, p, 2, NULL, 0);
+		if (rc != 0) {
+			return rc;
+		}
+	}
+	wl = 0;
+	switch (frame) {
+	case DFRAME_PAGE_A1:
+	case DFRAME_A1:
+		w[wl++] = lo;
+		break;
+	case DFRAME_PAGE_A1_COMB:
+		w[wl++] = 0xff;
+		w[wl++] = hi;
+		w[wl++] = lo;
+		break;
+	case DFRAME_PAGE_A2_BE:
+	case DFRAME_A2_BE:
+		w[wl++] = hi;
+		w[wl++] = lo;
+		break;
+	case DFRAME_PAGE_A2_LE:
+	case DFRAME_A2_LE:
+		w[wl++] = lo;
+		w[wl++] = hi;
+		break;
+	default:
+		return EINVAL;
+	}
+	return sweet_i2c_xfer(addr, w, wl, buf, len);
+}
+
+static int dsx_cur_page = -1;
+
+static int
+dsx_read_f(uint8_t addr, uint16_t reg, uint8_t *buf, int len, int frame)
+{
+	uint8_t hi = (uint8_t)((reg >> 8) & 0xff);
+	uint8_t lo = (uint8_t)(reg & 0xff);
 	int i, ok = 1;
 
-	if (use_page) {
-		/* page select: 0xFF <page> */
-		i2c_start();
-		ok &= i2c_write((uint8_t)(addr << 1));
-		ok &= i2c_write(0xff);
-		ok &= i2c_write((uint8_t)((reg >> 8) & 0xff));
-		i2c_stop();
-		if (!ok) {
-			return EIO;
+	if (dsx_qup) {
+		return dsx_read_q(addr, reg, buf, len, frame);
+	}
+
+	if (frame == DFRAME_PAGE_A1 || frame == DFRAME_PAGE_A2_BE ||
+	    frame == DFRAME_PAGE_A2_LE) {
+		if (dsx_cur_page != (int)hi) {
+			/* page select: 0xFF <page>, its own transaction */
+			i2c_start();
+			ok &= i2c_write((uint8_t)(addr << 1));
+			ok &= i2c_write(0xff);
+			ok &= i2c_write(hi);
+			i2c_stop();
+			if (!ok) {
+				dsx_cur_page = -1;
+				return EIO;
+			}
+			dsx_cur_page = (int)hi;
 		}
 	}
 
 	i2c_start();
 	ok &= i2c_write((uint8_t)(addr << 1));
-	if (addr_bytes == 2) {
-		ok &= i2c_write((uint8_t)((reg >> 8) & 0xff));
+	switch (frame) {
+	case DFRAME_PAGE_A1:
+	case DFRAME_A1:
+		ok &= i2c_write(lo);
+		break;
+	case DFRAME_PAGE_A1_COMB:
+		/* the vendor write, with the address appended to it */
+		ok &= i2c_write(0xff);
+		ok &= i2c_write(hi);
+		ok &= i2c_write(lo);
+		break;
+	case DFRAME_PAGE_A2_BE:
+	case DFRAME_A2_BE:
+		ok &= i2c_write(hi);
+		ok &= i2c_write(lo);
+		break;
+	case DFRAME_PAGE_A2_LE:
+	case DFRAME_A2_LE:
+		ok &= i2c_write(lo);
+		ok &= i2c_write(hi);
+		break;
+	default:
+		ok = 0;
+		break;
 	}
-	ok &= i2c_write((uint8_t)(reg & 0xff));
 	if (!ok) {
 		i2c_stop();
+		dsx_cur_page = -1;
 		return EIO;
 	}
 	i2c_start();
 	ok &= i2c_write((uint8_t)((addr << 1) | 1));
 	if (!ok) {
 		i2c_stop();
+		dsx_cur_page = -1;
 		return EIO;
 	}
 	for (i = 0; i < len; i++) {
@@ -433,11 +587,48 @@ dsx_read_ex(uint8_t addr, uint16_t reg, uint8_t *buf, int len,
 	return 0;
 }
 
-/* The vendor driver's read: page select, then one address byte. */
 static int
 dsx_read(uint8_t addr, uint16_t reg, uint8_t *buf, int len)
 {
-	return dsx_read_ex(addr, reg, buf, len, 1, 1);
+	return dsx_read_f(addr, reg, buf, len, dsx_frame);
+}
+
+/*
+ * A framing is only believed when the same register reads back the same six
+ * bytes twice and the entry one slot above it reads back something else. A
+ * streaming pointer fails the first test, and an off-by-one framing fails the
+ * second.
+ */
+static int
+dsx_frame_works(int frame, uint8_t *out)
+{
+	uint8_t a[DSX_PDT_ENTRY_SIZE], b[DSX_PDT_ENTRY_SIZE];
+
+	dsx_cur_page = -1;
+	uint8_t c[DSX_PDT_ENTRY_SIZE];
+	int i, differ = 0;
+
+	if (dsx_read_f(DSX_ADDR, DSX_PDT_START, a, sizeof(a), frame) != 0 ||
+	    dsx_read_f(DSX_ADDR, DSX_PDT_START, b, sizeof(b), frame) != 0 ||
+	    dsx_read_f(DSX_ADDR, DSX_PDT_START - DSX_PDT_ENTRY_SIZE, c,
+	    sizeof(c), frame) != 0) {
+		return 0;
+	}
+	for (i = 0; i < (int)sizeof(a); i++) {
+		if (a[i] != b[i]) {
+			return 0;
+		}
+		if (a[i] != c[i]) {
+			differ = 1;
+		}
+	}
+	if (!differ || (!a[0] && !a[5])) {
+		return 0;
+	}
+	for (i = 0; i < (int)sizeof(a); i++) {
+		out[i] = a[i];
+	}
+	return 1;
 }
 
 /* Hex plus printable text: the product and build strings are ASCII. */
@@ -461,15 +652,15 @@ dsx_dump(const char *what, uint16_t reg, const uint8_t *b, int len)
 
 struct dsx_funcs {
 	uint16_t f01_query;
+	uint16_t f01_ctrl;
+	uint16_t f01_data;
 	uint16_t f12_query;
 	uint16_t f12_ctrl;
 	uint16_t f12_data;
-	uint16_t f12_query_page;
-	uint16_t f12_ctrl_page;
-	uint16_t f12_data_page;
-	uint16_t f12_ctrl_28;
-	uint16_t f12_data_off;
-	int f12_data_size;
+	uint16_t f12_ctrl8;
+	uint16_t f12_ctrl28;
+	uint16_t f12_data1;
+	uint8_t f12_intr_mask;
 	int found_f01;
 	int found_f12;
 	int entries;
@@ -477,6 +668,19 @@ struct dsx_funcs {
 	uint16_t max_x;
 	uint16_t max_y;
 };
+
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static int
+dsx_popcnt8(uint8_t v)
+{
+	int c = 0;
+	while (v) {
+		c += (v & 1);
+		v >>= 1;
+	}
+	return c;
+}
+#endif
 
 /*
  * Read-only identification. No control register is written, so a wrong
@@ -487,15 +691,20 @@ struct dsx_funcs {
 static int
 dsx_write(uint8_t addr, uint16_t reg, uint8_t val)
 {
+	uint8_t page = (uint8_t)((reg >> 8) & 0xff);
 	int ok = 1;
 
-	i2c_start();
-	ok &= i2c_write((uint8_t)(addr << 1));
-	ok &= i2c_write(0xff);
-	ok &= i2c_write((uint8_t)((reg >> 8) & 0xff));
-	i2c_stop();
-	if (!ok) {
-		return EIO;
+	if (dsx_cur_page != (int)page) {
+		i2c_start();
+		ok &= i2c_write((uint8_t)(addr << 1));
+		ok &= i2c_write(0xff);
+		ok &= i2c_write(page);
+		i2c_stop();
+		if (!ok) {
+			dsx_cur_page = -1;
+			return EIO;
+		}
+		dsx_cur_page = (int)page;
 	}
 
 	i2c_start();
@@ -503,7 +712,11 @@ dsx_write(uint8_t addr, uint16_t reg, uint8_t val)
 	ok &= i2c_write((uint8_t)(reg & 0xff));
 	ok &= i2c_write(val);
 	i2c_stop();
-	return ok ? 0 : EIO;
+	if (!ok) {
+		dsx_cur_page = -1;
+		return EIO;
+	}
+	return 0;
 }
 
 static void
@@ -511,17 +724,18 @@ dsx_identify(struct dsx_funcs *f)
 {
 	uint8_t b[DSX_F01_QUERY_LEN];
 	uint16_t addr;
+	uint8_t intr_off = 0;
 
 	f->f01_query = 0;
+	f->f01_ctrl = 0;
+	f->f01_data = 0;
 	f->f12_query = 0;
 	f->f12_ctrl = 0;
 	f->f12_data = 0;
-	f->f12_query_page = 0;
-	f->f12_ctrl_page = 0;
-	f->f12_data_page = 0;
-	f->f12_ctrl_28 = 0;
-	f->f12_data_off = 0;
-	f->f12_data_size = 0;
+	f->f12_ctrl8 = 0;
+	f->f12_ctrl28 = 0;
+	f->f12_data1 = 0;
+	f->f12_intr_mask = 0;
 	f->found_f01 = 0;
 	f->found_f12 = 0;
 	f->entries = 0;
@@ -532,6 +746,7 @@ dsx_identify(struct dsx_funcs *f)
 	for (addr = DSX_PDT_START; addr > DSX_PDT_END;
 	    addr = (uint16_t)(addr - DSX_PDT_ENTRY_SIZE)) {
 		unsigned fn;
+		uint8_t intr_cnt;
 
 		if (dsx_read(DSX_ADDR, addr, b, DSX_PDT_ENTRY_SIZE) != 0) {
 			printf("WHYRED TOUCH: dsx pdt read failed at 0x%04x\n",
@@ -542,37 +757,71 @@ dsx_identify(struct dsx_funcs *f)
 			break;		/* fn_number 0 ends the table */
 		}
 		fn = b[5];
+		intr_cnt = b[4] & 0x07u;
 		f->entries++;
 		printf("WHYRED TOUCH: dsx fn %02x query %02x cmd %02x "
-		    "ctrl %02x data %02x intr %02x\n", fn, b[0], b[1], b[2],
-		    b[3], b[4] & 0x07);
+		    "ctrl %02x data %02x intr %02x (off %u)\n", fn, b[0], b[1],
+		    b[2], b[3], intr_cnt, intr_off);
 		if (fn == 0x01 && !f->found_f01) {
 			f->f01_query = b[0];
+			f->f01_ctrl = b[2];
+			f->f01_data = b[3];
 			f->found_f01 = 1;
 		} else if (fn == 0x12 && !f->found_f12) {
-			f->f12_query_page = (uint16_t)(addr >> 8);
-			f->f12_ctrl_page = (uint16_t)(addr >> 8);
-			f->f12_data_page = (uint16_t)(addr >> 8);
-			f->f12_query = (uint16_t)(((addr >> 8) << 8) | b[0]);
-			f->f12_ctrl = (uint16_t)(((addr >> 8) << 8) | b[2]);
-			f->f12_data = (uint16_t)(((addr >> 8) << 8) | b[3]);
+			f->f12_query = b[0];
+			f->f12_ctrl = b[2];
+			f->f12_data = b[3];
+			f->f12_intr_mask = (intr_cnt && intr_off < 8u) ?
+			    (uint8_t)(((1u << intr_cnt) - 1u) << intr_off) : 0u;
 			f->found_f12 = 1;
 		}
+		intr_off = (uint8_t)(intr_off + intr_cnt);
 	}
 
 	if (!f->found_f01) {
 		printf("WHYRED TOUCH: dsx no F01 in the page table\n");
 		return;
 	}
-	if (dsx_read(DSX_ADDR, f->f01_query, b, DSX_F01_QUERY_LEN) != 0) {
-		printf("WHYRED TOUCH: dsx F01 query read failed\n");
-		return;
-	}
-	dsx_dump("f01", f->f01_query, b, DSX_F01_QUERY_LEN);
-	printf("WHYRED TOUCH: dsx manufacturer %u product \"%.*s\" build "
-	    "%02x%02x%02x\n", b[0], DSX_PRODUCT_ID_SIZE,
-	    &b[DSX_PRODUCT_ID_OFFSET], b[18], b[19], b[20]);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	{
+		uint16_t st_reg = f->f01_data;
+		uint16_t ctrl0_reg = f->f01_ctrl;
+		uint16_t ie_reg = (uint16_t)(f->f01_ctrl + 1u);
+		uint8_t ie_want = f->f12_intr_mask ? f->f12_intr_mask : 0x04u;
+		uint8_t ctrl = 0, ie = 0;
 
+		if (dsx_read(DSX_ADDR, st_reg, b, 1) == 0) {
+			printf("X00TD TOUCH: F01 status before [0x%04x]=0x%02x "
+			    "(unconfigured=%d flashprog=%d)\n",
+			    st_reg, b[0], (b[0] >> 7) & 1, (b[0] >> 6) & 1);
+		}
+		if (dsx_read(DSX_ADDR, ctrl0_reg, &ctrl, 1) == 0) {
+			printf("X00TD TOUCH: F01 ctrl before [0x%04x]=0x%02x\n",
+			    ctrl0_reg, ctrl);
+			ctrl |= 0x84u;	/* configured (0x80) + nosleep (0x04) */
+			if (dsx_write(DSX_ADDR, ctrl0_reg, ctrl) == 0) {
+				printf("X00TD TOUCH: F01 configured (0x%04x = 0x%02x)\n",
+				    ctrl0_reg, ctrl);
+			} else {
+				printf("X00TD TOUCH: F01 configure FAILED at 0x%04x\n",
+				    ctrl0_reg);
+			}
+		} else {
+			printf("X00TD TOUCH: F01 ctrl read FAILED at 0x%04x\n", ctrl0_reg);
+		}
+		if (dsx_read(DSX_ADDR, ie_reg, &ie, 1) == 0) {
+			ie |= ie_want;
+			if (dsx_write(DSX_ADDR, ie_reg, ie) == 0) {
+				printf("X00TD TOUCH: F01 intr enable (0x%04x = 0x%02x "
+				    "f12_mask=0x%02x)\n", ie_reg, ie, ie_want);
+			}
+		}
+		if (dsx_read(DSX_ADDR, st_reg, b, 1) == 0) {
+			printf("X00TD TOUCH: F01 status after [0x%04x]=0x%02x "
+			    "(unconfigured=%d)\n", st_reg, b[0], (b[0] >> 7) & 1);
+		}
+	}
+#else
 	/* Read F01 device status (0x04): bit 7 = unconfigured, bit 6 = flash prog */
 	if (dsx_read(DSX_ADDR, 0x0004, b, 1) == 0) {
 		printf("WHYRED TOUCH: F01 status before = 0x%02x (unconfigured=%d flashprog=%d)\n",
@@ -608,155 +857,139 @@ dsx_identify(struct dsx_funcs *f)
 		printf("WHYRED TOUCH: F01 status after = 0x%02x (unconfigured=%d)\n",
 		    b[0], (b[0] >> 7) & 1);
 	}
+#endif
+	if (dsx_read(DSX_ADDR, f->f01_query, b, DSX_F01_QUERY_LEN) != 0) {
+		printf("WHYRED TOUCH: dsx F01 query read failed\n");
+		return;
+	}
+	dsx_dump("f01", f->f01_query, b, DSX_F01_QUERY_LEN);
+	printf("WHYRED TOUCH: dsx manufacturer %u product \"%.*s\" build "
+	    "%02x%02x%02x\n", b[0], DSX_PRODUCT_ID_SIZE,
+	    &b[DSX_PRODUCT_ID_OFFSET], b[18], b[19], b[20]);
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
 	if (f->found_f12) {
-		uint8_t q[20];
-		int qi, present_ctrls = 0, present_datas = 0;
+		uint8_t sz5 = 0, sz8 = 0, q5[9], q8[5], c8[4], f01d[2];
+		int c8_off = 0, c28_off = 0, has_c8 = 0, has_c28 = 0, d1_off = 0;
 
-		/* Read F12 query block (20 bytes: query_5 ctrl presence + query_8 data presence).
-		 * Retry with a small delay: bit-bang I2C needs the chip to settle between reads. */
-		for (qi = 0; qi < 3; qi++) {
-			if (dsx_read(DSX_ADDR, f->f12_query, q, sizeof(q)) == 0)
-				break;
-			delay(20000);
+		memset(q5, 0, sizeof(q5));
+		memset(q8, 0, sizeof(q8));
+		if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 4), &sz5, 1) == 0 &&
+		    sz5 > 0) {
+			if (sz5 > sizeof(q5))
+				sz5 = sizeof(q5);
+			if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 5), q5, sz5) == 0) {
+				dsx_dump("f12_q5", (uint16_t)(f->f12_query + 5), q5, sz5);
+				if (sz5 >= 2) {
+					c8_off = dsx_popcnt8(q5[1]);
+					has_c8 = (sz5 >= 3) && (q5[2] & 0x01);
+					c28_off = c8_off;
+					if (sz5 >= 3)
+						c28_off += dsx_popcnt8(q5[2]);
+					if (sz5 >= 4)
+						c28_off += dsx_popcnt8(q5[3]);
+					if (sz5 >= 5) {
+						c28_off += dsx_popcnt8(q5[4] & 0x0f);
+						has_c28 = (q5[4] & 0x10) != 0;
+					}
+				}
+			}
 		}
-		if (dsx_read(DSX_ADDR, f->f12_query, q, sizeof(q)) == 0) {
-			dsx_dump("f12q", f->f12_query, q, 12);
-
-			/* Parse query_5: byte at offset 4 = size_of_query6,
-			 * bytes at offsets 5-12 = ctrl0-ctrl63 presence bits. */
-			if (q[4] > 0 && q[4] <= 8) {
-				for (qi = 0; qi < q[4]; qi++) {
-					uint8_t ctrl_present = q[5 + qi];
-					while (ctrl_present) {
-						if (ctrl_present & 1) {
-							if (present_ctrls < 28)
-								present_ctrls++;
-							else
-								break;
-						}
-						ctrl_present >>= 1;
-					}
-					if (present_ctrls >= 28)
-						break;
-				}
+		if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 7), &sz8, 1) == 0 &&
+		    sz8 > 0) {
+			if (sz8 > sizeof(q8))
+				sz8 = sizeof(q8);
+			if (dsx_read(DSX_ADDR, (uint16_t)(f->f12_query + 8), q8, sz8) == 0) {
+				dsx_dump("f12_q8", (uint16_t)(f->f12_query + 8), q8, sz8);
+				if (sz8 >= 2)
+					d1_off = q8[1] & 0x01;
 			}
-			f->f12_ctrl_28 = (uint16_t)(f->f12_ctrl + present_ctrls);
-
-			/* Parse query_8: byte at offset 7 = size_of_query8,
-			 * bytes at offsets 8+ = data0-dataN presence bits. */
-			if (q[7] > 0 && q[7] <= 8) {
-				for (qi = 0; qi < q[7]; qi++) {
-					uint8_t data_present = q[8 + qi];
-					while (data_present) {
-						if (data_present & 1) {
-							present_datas++;
-						}
-						data_present >>= 1;
-					}
-				}
+		}
+		f->f12_data1 = (uint16_t)(f->f12_data + d1_off);
+		if (has_c8) {
+			f->f12_ctrl8 = (uint16_t)(f->f12_ctrl + c8_off);
+			if (dsx_read(DSX_ADDR, f->f12_ctrl8, c8, sizeof(c8)) == 0) {
+				f->max_x = (uint16_t)((c8[1] << 8) | c8[0]);
+				f->max_y = (uint16_t)((c8[3] << 8) | c8[2]);
 			}
-			f->f12_data_off = (uint16_t)(f->f12_data + present_datas);
-			f->f12_data_size = present_datas;
-
-			/* Parse max_x/max_y from query_8 if ctrl_8 is present. */
-			if (q[5] & 0x01) {	/* ctrl_8 present */
-				f->max_x = (uint16_t)((q[11] << 8) | q[10]);
-				f->max_y = (uint16_t)((q[13] << 8) | q[12]);
-			}
-			f->num_fingers = (q[1] & 0x07) + 1;
-
-			printf("WHYRED TOUCH: dsx f12 fingers %d max_x %u max_y %u\n",
-			    f->num_fingers, f->max_x, f->max_y);
-			printf("WHYRED TOUCH: dsx f12 ctrl_28 0x%04x data_off 0x%04x data_size %d\n",
-			    f->f12_ctrl_28, f->f12_data_off, f->f12_data_size);
-
-			/* Enable F12 reporting: write RPT_DEFAULT (0x01) to ctrl_28. */
-			if (f->f12_ctrl_28 != f->f12_ctrl) {
-				if (dsx_write(DSX_ADDR, f->f12_ctrl_28, 0x01) == 0) {
-					printf("WHYRED TOUCH: F12 reporting enabled (ctrl_28 0x%04x = 0x01)\n",
-					    f->f12_ctrl_28);
-				} else {
-					printf("WHYRED TOUCH: F12 reporting enable FAILED at 0x%04x\n",
-					    f->f12_ctrl_28);
-				}
-			}
-		} else {
-			printf("WHYRED TOUCH: dsx F12 query read failed at 0x%04x\n",
-			    f->f12_query);
-			/* Fall back to PDT data base. */
-			f->f12_data_off = f->f12_data;
-			f->f12_data_size = 8;
-			f->num_fingers = 1;
+		}
+		if (!f->max_x || !f->max_y) {
 			f->max_x = 1079;
 			f->max_y = 2159;
+		}
+		if (has_c28) {
+			f->f12_ctrl28 = (uint16_t)(f->f12_ctrl + c28_off);
+		}
+		f->num_fingers = 5;
+		if (f->found_f01 && dsx_read(DSX_ADDR, f->f01_data, f01d, 2) == 0) {
+			printf("X00TD TOUCH: f01 data [0x%04x]=%02x intr=%02x\n",
+			    f->f01_data, f01d[0], f01d[1]);
+		}
+		printf("X00TD TOUCH: f12 max_x %u max_y %u ctrl8 0x%04x ctrl28 0x%04x data1 0x%04x (d0=%d)\n",
+		    f->max_x, f->max_y, f->f12_ctrl8, f->f12_ctrl28, f->f12_data1, d1_off);
+	}
+#else
+	if (f->found_f12) {
+		if (dsx_read(DSX_ADDR, f->f12_query, b, 12) == 0) {
+			dsx_dump("f12q", f->f12_query, b, 12);
+			f->num_fingers = (b[1] & 0x07) + 1;
+			f->max_x = (uint16_t)((b[7] << 8) | b[6]);
+			f->max_y = (uint16_t)((b[9] << 8) | b[8]);
+			printf("WHYRED TOUCH: dsx f12 fingers %d max_x %u max_y %u\n",
+			    f->num_fingers, f->max_x, f->max_y);
 		}
 		printf("WHYRED TOUCH: dsx f12 ctrl 0x%04x data 0x%04x\n",
 		    f->f12_ctrl, f->f12_data);
 	}
+#endif
 }
 
 /* Painted band across the top of the panel; defined with panel_report below. */
 static void panel_band(uint32_t colour);
 
 /*
- * 0187 could not read the page descriptor table: reading 0x00e9 and then
- * 0x00e3 returned one continuous byte stream (0x00e9 -> 27 00 09 00 21 34,
- * 0x00e3 -> 2f 26 0d 04 01 01), and the "first" PDT entry decoded as
- * function 0x34, which cannot be the entry at 0x00e9 - that slot always holds
- * F01. Either the address phase is not taking effect or the chip is in a
- * state where it only streams. This diagnostic answers both questions in one
- * boot, read-only:
- *
- *   same address twice      does the second read repeat or advance?
- *   0x00e9, one byte        the vendor driver's protocol
- *   0x00e9, two bytes       the RMI4 protocol 0186 used
- *   0x00e8 / 0x00ea         off-by-one check on the same protocol
- *   0x00e9, no page select  page select itself may be the problem
- *   page 1, 0x0000          does 0xFF <page> reach a different page?
+ * Address-framing matrix. Every framing is tried against the one register
+ * whose contents we know for certain, 0x00e9, and the first one that gives
+ * back the same six bytes twice - and something else one slot above - is
+ * kept for the rest of the probe. One boot therefore answers both "does the
+ * address phase work at all" and, if it does, which framing the controller
+ * wanted.
  */
 static void
 dsx_diag(void)
 {
-	uint8_t a[8], b[8];
-	int i, same = 1;
+	uint8_t a[DSX_PDT_ENTRY_SIZE], b[DSX_PDT_ENTRY_SIZE];
+	int frame, best = -1;
 
-	if (dsx_read_ex(DSX_ADDR, 0x0000, a, sizeof(a), 1, 1) == 0) {
-		dsx_dump("diag 0000 a1 #1", 0x0000, a, sizeof(a));
-	} else {
-		printf("WHYRED TOUCH: diag 0000 a1 #1 read failed\n");
-	}
-	delay(2000);
-	if (dsx_read_ex(DSX_ADDR, 0x0000, b, sizeof(b), 1, 1) == 0) {
-		dsx_dump("diag 0000 a1 #2", 0x0000, b, sizeof(b));
-	} else {
-		printf("WHYRED TOUCH: diag 0000 a1 #2 read failed\n");
-	}
-	for (i = 0; i < (int)sizeof(a); i++) {
-		if (a[i] != b[i]) {
-			same = 0;
+	printf("WHYRED TOUCH: framing matrix over %s\n",
+	    dsx_qup ? "QUP1 (hardware I2C)" : "bit-bang");
+	for (frame = 0; frame < DFRAME_COUNT; frame++) {
+		if (dsx_frame_works(frame, a)) {
+			dsx_dump(dsx_frame_name[frame], DSX_PDT_START, a,
+			    sizeof(a));
+			printf("WHYRED TOUCH: frame %s addressed\n",
+			    dsx_frame_name[frame]);
+			if (best < 0) {
+				best = frame;
+			}
+		} else if (dsx_read_f(DSX_ADDR, DSX_PDT_START, b,
+		    sizeof(b), frame) == 0) {
+			dsx_dump(dsx_frame_name[frame], DSX_PDT_START, b,
+			    sizeof(b));
+			printf("WHYRED TOUCH: frame %s streams\n",
+			    dsx_frame_name[frame]);
+		} else {
+			printf("WHYRED TOUCH: frame %s failed\n",
+			    dsx_frame_name[frame]);
 		}
 	}
-	printf("WHYRED TOUCH: diag same address twice -> %s\n",
-	    same ? "repeated" : "advanced");
-
-	if (dsx_read_ex(DSX_ADDR, 0x00e9, a, 6, 1, 1) == 0) {
-		dsx_dump("diag 00e9 a1", 0x00e9, a, 6);
-	}
-	if (dsx_read_ex(DSX_ADDR, 0x00e9, a, 6, 1, 2) == 0) {
-		dsx_dump("diag 00e9 a2", 0x00e9, a, 6);
-	}
-	if (dsx_read_ex(DSX_ADDR, 0x00e8, a, 6, 1, 1) == 0) {
-		dsx_dump("diag 00e8 a1", 0x00e8, a, 6);
-	}
-	if (dsx_read_ex(DSX_ADDR, 0x00ea, a, 6, 1, 1) == 0) {
-		dsx_dump("diag 00ea a1", 0x00ea, a, 6);
-	}
-	if (dsx_read_ex(DSX_ADDR, 0x00e9, a, 6, 0, 2) == 0) {
-		dsx_dump("diag 00e9 a2 nopage", 0x00e9, a, 6);
-	}
-	if (dsx_read_ex(DSX_ADDR, 0x0100, a, 6, 1, 1) == 0) {
-		dsx_dump("diag page1 0000 a1", 0x0100, a, 6);
+	if (best >= 0) {
+		dsx_frame = best;
+		printf("WHYRED TOUCH: using frame %s\n",
+		    dsx_frame_name[best]);
+	} else {
+		printf("WHYRED TOUCH: no framing addressed the chip, keeping "
+		    "%s\n", dsx_frame_name[dsx_frame]);
 	}
 }
 
@@ -770,6 +1003,165 @@ dsx_diag(void)
 static struct touch_pin touch_irq;
 static int touch_irq_ready;
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static struct dsx_funcs x00td_dsx;
+static vm_offset_t x00td_north_tlmm;
+static int x00td_sleep_chan;
+
+static void dsx_reset(vm_offset_t north);
+
+static void
+x00td_touch_wait(unsigned ms)
+{
+	uint64_t deadline;
+
+	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+	(void)assert_wait_deadline(&x00td_sleep_chan, THREAD_UNINT, deadline);
+	thread_block(THREAD_CONTINUE_NULL);
+}
+
+static void
+x00td_enable_f12_reporting(const struct dsx_funcs *f)
+{
+	uint8_t rpt = 0;
+
+	if (!f->f12_ctrl28) {
+		return;
+	}
+	(void)dsx_read(DSX_ADDR, f->f12_ctrl28, &rpt, 1);
+	if (dsx_write(DSX_ADDR, f->f12_ctrl28, (uint8_t)(rpt | 0x1fu)) == 0) {
+		printf("X00TD TOUCH: F12 reporting enabled (ctrl28 0x%04x: 0x%02x -> 0x%02x)\n",
+		    f->f12_ctrl28, rpt, (uint8_t)(rpt | 0x1fu));
+	} else {
+		printf("X00TD TOUCH: F12 ctrl28 write FAILED at 0x%04x\n",
+		    f->f12_ctrl28);
+	}
+}
+
+static void
+x00td_release_all(uint8_t *f_down, const uint16_t *f_hx,
+    const uint16_t *f_hy, uint8_t nf)
+{
+	for (uint8_t fi = 0; fi < nf; fi++) {
+		if (f_down[fi]) {
+			sweet_hid_touch((int)fi, 0, (int)f_hx[fi], (int)f_hy[fi]);
+			f_down[fi] = 0;
+		}
+	}
+}
+
+static void
+x00td_touch_thread(__unused void *arg, __unused wait_result_t wr)
+{
+	uint8_t buf[5 * 8];
+	uint8_t f_down[5] = { 0 };
+	uint16_t f_hx[5] = { 0 }, f_hy[5] = { 0 };
+	uint16_t max_x = x00td_dsx.max_x ? x00td_dsx.max_x : 1079u;
+	uint16_t max_y = x00td_dsx.max_y ? x00td_dsx.max_y : 2159u;
+	uint16_t data_reg = x00td_dsx.f12_data1 ? x00td_dsx.f12_data1 :
+	    x00td_dsx.f12_data;
+	uint8_t nf = (x00td_dsx.num_fingers > 0 && x00td_dsx.num_fingers <= 5) ?
+	    (uint8_t)x00td_dsx.num_fingers : 5u;
+	int down_logs = 0, pkt_logs = 0;
+	unsigned ticks = 0, hb_ticks = 0, total_errs = 0, consec_errs = 0;
+	uint8_t last_b0 = 0;
+
+	x00td_enable_f12_reporting(&x00td_dsx);
+	x00td_touch_wait(20);
+	printf("X00TD TOUCH: polling thread started (data1 0x%04x max %u/%u nf=%u)\n",
+	    data_reg, max_x, max_y, nf);
+	for (;;) {
+		int irq_low = touch_irq_ready && !pin_read(&touch_irq);
+		uint8_t any_down = 0;
+
+		for (uint8_t fi = 0; fi < nf; fi++) {
+			any_down |= f_down[fi];
+		}
+
+		if (irq_low || any_down || (ticks++ % 4u) == 0) {
+			if (irq_low && x00td_dsx.found_f01) {
+				uint8_t st_dummy[2];
+				(void)dsx_read(DSX_ADDR, x00td_dsx.f01_data, st_dummy, 2);
+			}
+			if (dsx_read(DSX_ADDR, data_reg, buf, (int)(nf * 8u)) != 0) {
+				total_errs++;
+				consec_errs++;
+				if (consec_errs == 1u || (total_errs % 50u) == 0u) {
+					printf("X00TD TOUCH: F12 read error (#%u consec=%u)\n",
+					    total_errs, consec_errs);
+				}
+				x00td_release_all(f_down, f_hx, f_hy, nf);
+				(void)i2c_clear_bus();
+				if (consec_errs >= 10u && x00td_north_tlmm) {
+					printf("X00TD TOUCH: %u consecutive errors; resetting DSX\n",
+					    consec_errs);
+					dsx_reset(x00td_north_tlmm);
+					dsx_identify(&x00td_dsx);
+					x00td_enable_f12_reporting(&x00td_dsx);
+					max_x = x00td_dsx.max_x ? x00td_dsx.max_x : 1079u;
+					max_y = x00td_dsx.max_y ? x00td_dsx.max_y : 2159u;
+					data_reg = x00td_dsx.f12_data1 ? x00td_dsx.f12_data1 :
+					    x00td_dsx.f12_data;
+					nf = (x00td_dsx.num_fingers > 0 && x00td_dsx.num_fingers <= 5) ?
+					    (uint8_t)x00td_dsx.num_fingers : 5u;
+					consec_errs = 0u;
+				}
+				x00td_touch_wait(50);
+				continue;
+			}
+			consec_errs = 0u;
+			last_b0 = buf[0];
+			if (buf[0] != 0x00 && pkt_logs < 6) {
+				pkt_logs++;
+				printf("X00TD TOUCH: pkt %02x %02x %02x %02x %02x %02x %02x %02x\n",
+				    buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7]);
+			}
+			for (uint8_t fi = 0; fi < nf; fi++) {
+				const uint8_t *rec = &buf[fi * 8u];
+				uint8_t obj = rec[0] & 0x07u;
+
+				if (obj >= 1u && obj <= 6u) {
+					uint16_t x_raw = (uint16_t)((rec[2] << 8) | rec[1]);
+					uint16_t y_raw = (uint16_t)((rec[4] << 8) | rec[3]);
+
+					if (x_raw <= max_x && y_raw <= max_y) {
+						unsigned x_hid = (unsigned)((uint32_t)x_raw * 1079u) / max_x;
+						/* SweetHIDTouch normalizes y by / 2400; stretch panel height to 0..2399. */
+						unsigned y_hid = (unsigned)((uint32_t)y_raw * 2399u) / max_y;
+
+						if (fi == 0 && !f_down[0] && down_logs < 8) {
+							down_logs++;
+							printf("X00TD TOUCH: down x=%u y=%u -> hid %u,%u\n",
+							    x_raw, y_raw, x_hid, y_hid);
+						}
+						f_hx[fi] = (uint16_t)x_hid;
+						f_hy[fi] = (uint16_t)y_hid;
+						sweet_hid_touch((int)fi, 1, (int)x_hid, (int)y_hid);
+						f_down[fi] = 1u;
+					}
+				} else if (obj == 0u && f_down[fi]) {
+					/* Lift at the finger's last position instead of jumping parent HID coords to (0,0). */
+					sweet_hid_touch((int)fi, 0, (int)f_hx[fi], (int)f_hy[fi]);
+					f_down[fi] = 0u;
+				}
+			}
+		}
+		if (++hb_ticks >= 250u) {
+			uint8_t f01_st = 0;
+			int irq_lvl = touch_irq_ready ? pin_read(&touch_irq) : -1;
+
+			hb_ticks = 0u;
+			if (x00td_dsx.found_f01) {
+				(void)dsx_read(DSX_ADDR, x00td_dsx.f01_data, &f01_st, 1);
+			}
+			printf("X00TD TOUCH: heartbeat irq=%d b0=0x%02x f01=0x%02x errs=%u consec=%u down=%u\n",
+			    irq_lvl, last_b0, f01_st, total_errs, consec_errs, any_down);
+		}
+		x00td_touch_wait(8);
+	}
+}
+#endif
+
 static void
 touch_irq_setup(vm_offset_t north)
 {
@@ -782,18 +1174,15 @@ touch_irq_setup(vm_offset_t north)
 static void
 dsx_touch_test(const struct dsx_funcs *f, uint32_t seconds)
 {
-	uint8_t b[16];
+	uint8_t b[8];
 	int i, touched = 0, irq_level, irq_edges = 0;
 	uint16_t max_x = f->max_x ? f->max_x : 1079;
 	uint16_t max_y = f->max_y ? f->max_y : 2159;
 	uint32_t hid_on = 0;
 	static int was_down = 0;
-	uint16_t data_off = f->f12_data_off ? f->f12_data_off : f->f12_data;
-	int data_size = f->f12_data_size ? f->f12_data_size : 8;
-
 	(void)PE_parse_boot_argn("sweethidtouch", &hid_on, sizeof(hid_on));
 
-	if (!f->found_f12 || !data_off) {
+	if (!f->found_f12 || !f->f12_data) {
 		printf("WHYRED TOUCH: no F12 data base, cannot poll touch\n");
 		return;
 	}
@@ -801,22 +1190,19 @@ dsx_touch_test(const struct dsx_funcs *f, uint32_t seconds)
 		seconds = 60;	/* keep the boot bounded */
 	}
 
-	/* Enable active reporting: write RPT_DEFAULT (0x01) to F12 ctrl_28. */
-	if (f->f12_ctrl_28 && f->f12_ctrl_28 != f->f12_ctrl) {
-		if (dsx_write(DSX_ADDR, f->f12_ctrl_28, 0x01) == 0) {
-			printf("WHYRED TOUCH: F12 reporting enabled (ctrl_28 0x%04x = 0x01)\n",
-			    f->f12_ctrl_28);
-		} else {
-			printf("WHYRED TOUCH: F12 reporting enable FAILED at 0x%04x\n",
-			    f->f12_ctrl_28);
-		}
-		delay(50000);
+	/* Enable active reporting: write 0x00 to the F12 control base. */
+	if (dsx_write(DSX_ADDR, f->f12_ctrl, 0x00) == 0) {
+		printf("WHYRED TOUCH: F12 active mode enabled (ctrl 0x%04x = 0)\n",
+		    f->f12_ctrl);
+	} else {
+		printf("WHYRED TOUCH: F12 active-mode write FAILED at 0x%04x\n",
+		    f->f12_ctrl);
 	}
+	delay(50000);
 
 	irq_level = touch_irq_ready ? pin_read(&touch_irq) : 1;
 	printf("WHYRED TOUCH: polling F12 data 0x%04x for %u s; irq %d at start; "
-	    "max_x %u max_y %u\n", data_off, seconds, irq_level, max_x,
-	    max_y);
+	    "max_x %u max_y %u\n", f->f12_data, seconds, irq_level, max_x, max_y);
 	panel_band(0xff2040e0);		/* blue: waiting for a finger */
 
 	for (i = 0; i < (int)(seconds * 50); i++) {
@@ -836,7 +1222,7 @@ dsx_touch_test(const struct dsx_funcs *f, uint32_t seconds)
 				}
 			}
 		}
-		if (dsx_read(DSX_ADDR, data_off, b, data_size > 16 ? 16 : data_size) != 0) {
+		if (dsx_read(DSX_ADDR, f->f12_data, b, sizeof(b)) != 0) {
 			printf("WHYRED TOUCH: F12 data read failed\n");
 			break;
 		}
@@ -850,16 +1236,13 @@ dsx_touch_test(const struct dsx_funcs *f, uint32_t seconds)
 				    "(max %u/%u) - skipping\n", x_raw, y_raw,
 				    max_x, max_y);
 			} else {
-				x_panel = (unsigned)((uint32_t)x_raw * 1079u) /
-				    max_x;
-				y_panel = (unsigned)((uint32_t)y_raw * 2159u) /
-				    max_y;
+				x_panel = (unsigned)((uint32_t)x_raw * 1079u) / max_x;
+				y_panel = (unsigned)((uint32_t)y_raw * 2159u) / max_y;
 				printf("WHYRED TOUCH: TOUCH x_raw %u y_raw %u -> panel x %u "
-				    "y %u (z %u wx %u wy %u)\n", x_raw, y_raw,
-				    x_panel, y_panel, b[5], b[6], b[7]);
+				    "y %u (z %u wx %u wy %u)\n", x_raw, y_raw, x_panel,
+				    y_panel, b[5], b[6], b[7]);
 				if (hid_on) {
-					sweet_hid_touch(0, 1, (int)x_panel,
-					    (int)y_panel);
+					sweet_hid_touch(0, 1, (int)x_panel, (int)y_panel);
 				}
 				was_down = 1;
 			}
@@ -982,25 +1365,162 @@ panel_report(int acks, uint8_t first)
 	    acks > 0 ? 0xff20e020 : 0xffe02020);
 }
 
+/*
+ * whyred's DT: synaptics,reset-active-ms = 20, reset-delay-ms = 200. The
+ * controller boots its firmware during that delay, so wait before any read.
+ * This is also the escape hatch from flash-programming mode: a reset after
+ * ENABLE_FLASH_PROG brings the part back to application firmware.
+ */
+static void
+dsx_reset(vm_offset_t north)
+{
+	struct touch_pin rst;
+
+	dsx_cur_page = -1;
+
+	pin_setup(&rst, north, WHYRED_RST);
+	pin_out(&rst, 0);
+	delay(20000);
+	pin_out(&rst, 1);
+	delay(250000);
+	printf("WHYRED TOUCH: reset pulse low 20 ms, high 200 ms + 50 ms "
+	    "settle\n");
+}
+
+/*
+ * Diagnostics only: hand the phone back to the bootloader without a key
+ * press. The vendor msm-poweroff.c does exactly this for
+ * "reboot bootloader": write RESTART_REASON_BOOTLOADER into the IMEM slot
+ * and drop PS_HOLD. sdm660.dtsi names both:
+ *
+ *   qcom,msm-imem@146bf000 / restart_reason@65c -> 0x146bf65c
+ *   restart@10ac000    ("qcom,pshold")          -> 0x010ac000
+ *
+ * ABL reads the reason on the next boot and enters fastboot. IMEM is in the
+ * always-on domain and survives the warm reset PS_HOLD causes, which is why
+ * the reason has to be written first.
+ */
+#define IMEM_RESTART_REASON_PA	0x146bf65cu
+#define PSHOLD_PA		0x010ac000u
+#define RESTART_REASON_BOOTLOADER 0x77665500u
+
+static void
+whyred_reboot_bootloader(void)
+{
+	volatile uint32_t *reason, *pshold;
+
+	reason = (volatile uint32_t *)ml_io_map_unmappable(
+	    IMEM_RESTART_REASON_PA, 4, VM_WIMG_IO);
+	pshold = (volatile uint32_t *)ml_io_map_unmappable(PSHOLD_PA, 4,
+	    VM_WIMG_IO);
+	if (!reason || !pshold) {
+		printf("WHYRED TOUCH: cannot map IMEM/PS_HOLD, staying up\n");
+		return;
+	}
+	*reason = RESTART_REASON_BOOTLOADER;
+	__asm__ volatile("dsb sy" ::: "memory");
+	printf("WHYRED TOUCH: restart reason 0x%08x set, resetting to fastboot\n",
+	    RESTART_REASON_BOOTLOADER);
+	/* two flusher ticks, so the ring lands before the reset */
+	delay(3000000);
+	*pshold = 0;
+	for (;;) {
+		delay(1000000);
+	}
+}
+
+/*
+ * Once XNU owns the USB controller the diag image has no way back except the
+ * reset above, and a stall in the GCC or QUP register window happens before
+ * that call is reached - the phone then sits on the colour bars with no USB at
+ * all until someone holds Power. Arm this before the first clock write so a
+ * hung probe still lands in fastboot: the timer runs on another core, and both
+ * the IMEM reason and PS_HOLD are outside the BLSP register window that
+ * stalls. sweetouchwatchdog=<seconds> overrides the delay, 0 disables it.
+ */
+static void
+whyred_reboot_watchdog(void *arg, __unused wait_result_t wr)
+{
+	int seconds = (int)(uintptr_t)arg;
+
+	printf("WHYRED TOUCH: reboot watchdog armed, %d s\n", seconds);
+	while (seconds > 0) {
+		int chunk = seconds > 10 ? 10 : seconds;
+
+		(void)tsleep(&whyred_reboot_watchdog, PZERO, "sweetwd",
+		    chunk * hz);
+		seconds -= chunk;
+	}
+	printf("WHYRED TOUCH: watchdog fired, probe did not finish\n");
+	whyred_reboot_bootloader();
+}
+
+static void
+whyred_arm_reboot_watchdog(void)
+{
+	uint32_t seconds = 0;
+	thread_t thread;
+
+	if (!PE_parse_boot_argn("sweetouchwatchdog", &seconds,
+	    sizeof(seconds))) {
+		seconds = 300;
+	}
+	if (seconds == 0) {
+		return;
+	}
+	if (kernel_thread_start(whyred_reboot_watchdog,
+	    (void *)(uintptr_t)seconds, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	} else {
+		printf("WHYRED TOUCH: cannot arm the reboot watchdog\n");
+	}
+}
+
 int
 santoni_touch_probe(void)
 {
 	vm_offset_t south, north;
-	uint32_t on = 0, pulse = 0, wait, halt;
+	uint32_t on = 0, pulse = 0, wait, halt, qup = 0, reboot = 0;
 	uint8_t id[3] = { 0, 0, 0 };
 	uint8_t first_ack = 0;
 	struct dsx_funcs dsx;
 	int addr, acks = 0, pulsed, saw_rmi = 0;
 	uint32_t touch_s;
 	uint32_t rst_cfg, rst_io, irq_cfg, irq_io;
+	vm_offset_t bus_tile;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	uint32_t enabled = 1, i2c_diag = 0;
 
+	if (touch_probe_done) {
+		return 0;
+	}
+	(void)PE_parse_boot_argn("sweettouch", &enabled, sizeof(enabled));
+	(void)PE_parse_boot_argn("sweetouchi2c", &i2c_diag, sizeof(i2c_diag));
+	if (!enabled && !i2c_diag) {
+		printf("X00TD TOUCH: disabled (sweettouch=0)\n");
+		return 0;
+	}
+	on = i2c_diag;
+#else
 	if (touch_probe_done) {
 		return 0;
 	}
 	if (!PE_parse_boot_argn("sweetouchi2c", &on, sizeof(on)) || !on) {
 		return 0;
 	}
+#endif
 	touch_probe_done = 1;
+
+	/*
+	 * Arm the way out before the first clock or QUP register write. A stall
+	 * in either window leaves the phone with no USB at all, and the reset
+	 * at the end of the probe is never reached, so the timer has to start
+	 * here.
+	 */
+	if (PE_parse_boot_argn("sweetouchreboot", &reboot, sizeof(reboot)) &&
+	    reboot) {
+		whyred_arm_reboot_watchdog();
+	}
 
 	south = ml_io_map_unmappable(WHYRED_TLMM_BASE + WHYRED_TLMM_SOUTH,
 	    0x10000, VM_WIMG_IO);
@@ -1021,8 +1541,14 @@ santoni_touch_probe(void)
 	    "irq cfg %08x io %08x\n", (void *)south, (void *)north, rst_cfg,
 	    rst_io, irq_cfg, irq_io);
 
-	pin_setup(&touch_sda, south, WHYRED_SDA);
-	pin_setup(&touch_scl, south, WHYRED_SCL);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	/* SDM636/660 TLMM places GPIO 14/15 (blsp_i2c4) in the NORTH tile. */
+	bus_tile = north;
+#else
+	bus_tile = south;
+#endif
+	pin_setup(&touch_sda, bus_tile, WHYRED_SDA);
+	pin_setup(&touch_scl, bus_tile, WHYRED_SCL);
 	printf("WHYRED TOUCH: sda%d ctl %08x scl%d ctl %08x; idle sda %d scl "
 	    "%d\n", WHYRED_SDA, touch_sda.idle, WHYRED_SCL, touch_scl.idle,
 	    pin_read(&touch_sda), pin_read(&touch_scl));
@@ -1033,20 +1559,72 @@ santoni_touch_probe(void)
 	}
 
 	if (PE_parse_boot_argn("sweetouchreset", &pulse, sizeof(pulse)) && pulse) {
-		struct touch_pin rst;
-
-		/* whyred's DT: synaptics,reset-active-ms = 20,
-		 * synaptics,reset-delay-ms = 200; the controller boots its
-		 * firmware during that delay, so wait before any read. */
-		pin_setup(&rst, north, WHYRED_RST);
-		pin_out(&rst, 0);
-		delay(20000);
-		pin_out(&rst, 1);
-		delay(250000);
-		printf("WHYRED TOUCH: reset pulse low 20 ms, high 200 ms + "
-		    "50 ms settle\n");
+		dsx_reset(north);
 	}
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	(void)addr; (void)id; (void)qup;
+	if (i2c_ack(DSX_ADDR)) {
+		acks = 1;
+		first_ack = DSX_ADDR;
+		saw_rmi = 1;
+		printf("X00TD TOUCH: ack 0x%02x\n", DSX_ADDR);
+	} else if (!pulse) {
+		dsx_reset(north);
+		if (i2c_ack(DSX_ADDR)) {
+			acks = 1;
+			first_ack = DSX_ADDR;
+			saw_rmi = 1;
+			printf("X00TD TOUCH: ack 0x%02x after reset\n", DSX_ADDR);
+		}
+	}
+	if (!saw_rmi) {
+		for (addr = 0x08; addr <= 0x77; addr++) {
+			if (!i2c_ack((uint8_t)addr)) {
+				continue;
+			}
+			acks++;
+			if (acks == 1) {
+				first_ack = (uint8_t)addr;
+			}
+			printf("X00TD TOUCH: fallback ack 0x%02x\n", addr);
+		}
+		printf("X00TD TOUCH: no DSX at 0x%02x (acks %d, sda %d scl %d)\n",
+		    DSX_ADDR, acks, pin_read(&touch_sda), pin_read(&touch_scl));
+	}
+
+	if (saw_rmi) {
+		touch_irq_setup(north);
+		dsx_diag();
+		dsx_identify(&dsx);
+		if (!dsx.found_f12) {
+			printf("X00TD TOUCH: F12 absent (%d entries), resetting once\n",
+			    dsx.entries);
+			dsx_reset(north);
+			dsx_diag();
+			dsx_identify(&dsx);
+		}
+		touch_s = 0;
+		if (PE_parse_boot_argn("sweetouchtouch", &touch_s,
+		    sizeof(touch_s)) && touch_s) {
+			dsx_touch_test(&dsx, touch_s);
+		}
+		if (dsx.found_f12 && enabled) {
+			thread_t thread;
+			kern_return_t kr;
+
+			x00td_dsx = dsx;
+			x00td_north_tlmm = north;
+			kr = kernel_thread_start(x00td_touch_thread, NULL, &thread);
+			if (kr == KERN_SUCCESS) {
+				thread_deallocate(thread);
+			} else {
+				printf("X00TD TOUCH: failed to start polling thread (kr=%d)\n",
+				    (int)kr);
+			}
+		}
+	}
+#else /* !ARM64_BOARD_CONFIG_X00TD */
 	for (addr = 0x08; addr <= 0x77; addr++) {
 		if (!i2c_ack((uint8_t)addr)) {
 			continue;
@@ -1075,15 +1653,47 @@ santoni_touch_probe(void)
 	    "scl %d\n", acks, pin_read(&touch_sda), pin_read(&touch_scl));
 
 	if (saw_rmi) {
+		/*
+		 * The address is known and the bus is healthy, so the QUP can
+		 * take over the same wires. Init is after the scan on purpose:
+		 * it re-muxes GPIO2/3 from plain GPIO to blsp_i2c1, which would
+		 * break the bit-bang search if it came first. If the QUP does
+		 * not come up, every read below stays on the old path.
+		 */
+		if (PE_parse_boot_argn("sweeti2c", &qup, sizeof(qup)) && qup) {
+			if (sweet_i2c_init() == 0) {
+				dsx_qup = 1;
+				printf("WHYRED TOUCH: DSX reads over QUP1 "
+				    "(hardware I2C, repeated start)\n");
+			} else {
+				printf("WHYRED TOUCH: QUP1 init failed, "
+				    "staying on bit-bang\n");
+			}
+		}
 		touch_irq_setup(north);
 		dsx_diag();
 		dsx_identify(&dsx);
+		if (!dsx.found_f12 && dsx.found_f01 && dsx.entries <= 2) {
+			/*
+			 * F34 + F01 and nothing else is exactly the table the
+			 * flash-programming (bootloader) firmware exposes, and
+			 * it is what a part left in flash-pgm mode looks like.
+			 * One reset boots it back into application firmware.
+			 */
+			printf("WHYRED TOUCH: PDT has %d entries, F01 and no "
+			    "F12 - bootloader mode; resetting once\n",
+			    dsx.entries);
+			dsx_reset(north);
+			dsx_diag();
+			dsx_identify(&dsx);
+		}
 		touch_s = 0;
 		if (PE_parse_boot_argn("sweetouchtouch", &touch_s,
 		    sizeof(touch_s)) && touch_s) {
 			dsx_touch_test(&dsx, touch_s);
 		}
 	}
+#endif /* ARM64_BOARD_CONFIG_X00TD */
 
 	/*
 	 * Hold the panel so the answer is readable without a serial cable:
@@ -1111,7 +1721,11 @@ santoni_touch_probe(void)
 		}
 	}
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	wait = on ? 15 : 0;
+#else
 	wait = 15;
+#endif
 	(void)PE_parse_boot_argn("sweetouchwait", &wait, sizeof(wait));
 	if (wait) {
 		if (wait > 60) {
@@ -1119,6 +1733,16 @@ santoni_touch_probe(void)
 		}
 		printf("WHYRED TOUCH: holding the panel %u s\n", wait);
 		delay((int)(wait * 1000000u));
+	}
+
+	/*
+	 * The diag image cannot be recovered by adb once XNU owns the phone,
+	 * so it walks itself back to fastboot. Only the diagnostic build
+	 * passes this boot argument.
+	 */
+	if (PE_parse_boot_argn("sweetouchreboot", &reboot, sizeof(reboot)) &&
+	    reboot) {
+		whyred_reboot_bootloader();
 	}
 	return acks ? 0 : ENXIO;
 }
