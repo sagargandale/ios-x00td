@@ -1304,6 +1304,94 @@ python3 tools/check_patch.py "$P211" -q \
 	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:sweetfb_h'
 echo "ok   0211 adds configurable 18:9 1125x2250 logical canvas for zero stretch/bars"
 
+echo "== X00TD Canvas Sync: 0212 syncs /arm-io/disp0 canvas and SweetHID bounds =="
+P212="xnu/patches/0212-x00td-sync-disp0-canvas-and-hid.patch"
+python3 tools/check_patch.py "$P212" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:canvas-width' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:canvas-height' \
+	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:doScale' \
+	--added-contains 'iokit/Kernel/arm/hid/SweetHID.cpp:effH'
+python3 - <<'PY'
+import struct, sys
+sys.path.insert(0, 'tools')
+import mkadt, adt
+
+def disp0_canvas(board, native=False):
+    root = mkadt.build(board=board, native=native)
+    blob = adt.serialize(root)
+    parsed, _ = adt.parse(blob)
+    for c in parsed.children:
+        if dict((k, v) for k, f, v in c.props).get('name') == b'arm-io\0':
+            for sub in c.children:
+                props = dict((k, v) for k, f, v in sub.props)
+                if props.get('name') == b'disp0\0':
+                    cw = struct.unpack('<I', props['canvas-width'])[0]
+                    ch = struct.unpack('<I', props['canvas-height'])[0]
+                    return cw, ch
+    raise AssertionError('no /arm-io/disp0')
+
+# X00TD non-native ADT canvas must match 0211 default 1125x2250; others stay 1125x2436
+assert disp0_canvas('x00td', native=False) == (1125, 2250), disp0_canvas('x00td', False)
+assert disp0_canvas('x00td', native=True) == (1080, 2160), disp0_canvas('x00td', True)
+assert disp0_canvas('whyred', native=False) == (1125, 2436), disp0_canvas('whyred', False)
+assert disp0_canvas('lavender', native=False) == (1125, 2436), disp0_canvas('lavender', False)
+
+# Mirror exact SweetFramebuffer + SweetHID scaling math for X00TD (1080x2160 panel)
+def calc_rect(pan_w, pan_h, log_w, log_h, scale, aspect, native=0):
+    if log_w == 0 or log_w > 2048:
+        log_w = 1125
+    if log_h == 0 or log_h > 4096:
+        log_h = 2436
+    eff_w, eff_h = pan_w, pan_h
+    if not native and pan_w <= log_w and pan_h <= log_h:
+        eff_w, eff_h = log_w, log_h
+    do_scale = (scale != 0 and (eff_w != pan_w or eff_h != pan_h) and pan_w <= 2048 and pan_h <= 4096)
+    out_x = out_y = 0
+    out_w, out_h = pan_w, pan_h
+    if do_scale and aspect != 0:
+        if pan_w * eff_h > pan_h * eff_w:
+            out_h = pan_h
+            out_w = (pan_h * eff_w + eff_h // 2) // eff_h
+        else:
+            out_w = pan_w
+            out_h = (pan_w * eff_h + eff_w // 2) // eff_w
+        out_w = min(out_w, pan_w)
+        out_h = min(out_h, pan_h)
+        out_x = (pan_w - out_w) // 2
+        out_y = (pan_h - out_h) // 2
+    if do_scale:
+        hid_ox = -out_x
+        hid_lw = out_w
+        hid_oy = -((out_y * 2400 + pan_h // 2) // pan_h)
+        hid_lh = (out_h * 2400 + pan_h // 2) // pan_h
+    else:
+        hid_lw = eff_w
+        hid_lh = (eff_h * 2400 + pan_h // 2) // pan_h
+        hid_ox = ((hid_lw - pan_w) // 2) & ~3
+        hid_oy = (hid_lh - 2400) // 2
+    return (out_w, out_h, out_x, out_y), (hid_lw, hid_lh, -hid_ox, -hid_oy), do_scale
+
+fb, hid, sc = calc_rect(1080, 2160, 1125, 2250, 1, 1)
+assert sc and fb == (1080, 2160, 0, 0), (fb, hid, sc)
+assert hid == (1080, 2400, 0, 0), hid
+
+fb2436, hid2436, sc2436 = calc_rect(1080, 2160, 1125, 2436, 1, 1)
+assert sc2436 and fb2436 == (998, 2160, 41, 0), (fb2436, hid2436)
+assert hid2436 == (998, 2400, 41, 0), hid2436
+
+fb2340, hid2340, sc2340 = calc_rect(1080, 2160, 1125, 2340, 1, 1)
+assert sc2340 and fb2340 == (1038, 2160, 21, 0), (fb2340, hid2340)
+assert hid2340 == (1038, 2400, 21, 0), hid2340
+
+fb2436_s, hid2436_s, sc2436_s = calc_rect(1080, 2160, 1125, 2436, 1, 0)
+assert sc2436_s and fb2436_s == (1080, 2160, 0, 0), fb2436_s
+assert hid2436_s == (1080, 2400, 0, 0), hid2436_s
+
+fb_low, hid_low, sc_low = calc_rect(1080, 2160, 1125, 2000, 1, 1)
+assert not sc_low and fb_low == (1080, 2160, 0, 0) and hid_low == (1080, 2400, 0, 0), (fb_low, hid_low, sc_low)
+PY
+echo "ok   0212 syncs disp0 canvas and SweetHID math (1125x2250->1080x2160+0+0, 2340->1038x2160+21+0, 2436->998x2160+41+0)"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

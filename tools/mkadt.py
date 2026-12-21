@@ -44,6 +44,7 @@ BOARDS = {
     'x00td': {
         'name': 'x00td', 'vendor': 'asus', 'soc': 'sdm636',
         'panel_w': 1080, 'panel_h': 2160,
+        'canvas_w': 1125, 'canvas_h': 2250,
         'cpu_hz': 1800000000,
         'ecid': 0x5830305444000001,          # 'X00TD\0\0\1', synthetic
         'manifest': b'x00td boot manifest',
@@ -176,8 +177,8 @@ def build(seed=None, qemu=False, native=False, board=DEFAULT_BOARD):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(fb_w if native else 1125)),
-            ('canvas-height', u32(fb_h if native else 2436)),
+            ('canvas-width', u32(fb_w if native else cfg.get('canvas_w', 1125))),
+            ('canvas-height', u32(fb_h if native else cfg.get('canvas_h', 2436))),
         ])])
 
     fbcon = node('sweet-fbcon', [

@@ -356,6 +356,11 @@ AppleCLCD::start(IOService *provider)
 		fLogicalW = logW;
 		fLogicalH = logH;
 	}
+	if (provider != NULL) {
+		uint32_t cw = fLogicalW, ch = fLogicalH;
+		provider->setProperty("canvas-width", &cw, sizeof(cw));
+		provider->setProperty("canvas-height", &ch, sizeof(ch));
+	}
 	fScale = (scale != 0 && (fLogicalW != fWidth || fLogicalH != fHeight) &&
 	    fWidth <= 2048 && fHeight <= 4096);
 	fOutX = 0;
