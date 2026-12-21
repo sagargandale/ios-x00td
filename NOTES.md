@@ -4767,10 +4767,10 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
   - Repacked fallback image ready locally: `images/local-0211/shim-boot-0211-2340-adt2340.img` (`sweetfb_h=2340 sweetfb_aspect=1`, ADT `canvas-height=2340`).
 - **Boot-arg fallbacks for X00TD (`1080x2160` panel, `0212` syncs ADT automatically)**:
   - `sweetfb_h=2250` (default): `1080x2160+0+0`, no bars, no stretch (**observed**: triggers red `rdar://45025538` status bar on stock iOS 16 UIKit).
-  - `sweetfb_h=2340 sweetfb_aspect=1`: `1038x2160+21+0`, ~21 px bars each side (untested on device — test next to check if `rdar://45025538` clears).
+  - `sweetfb_h=2340 sweetfb_aspect=1`: `1038x2160+21+0`, ~21 px bars each side (**observed 2026-12-21** via `shim-boot-0211-2340-adt2340.img`: still shows `21 px` bars AND red `rdar://45025538` status bar error).
   - `sweetfb_h=2436 sweetfb_aspect=1`: `998x2160+41+0`, 41 px bars each side (the `0210` look; **verified** no `rdar://45025538`, zero stretch).
   - `sweetfb_h=2436 sweetfb_aspect=0`: `1080x2160+0+0`, full screen but ~8% stretched (**avoid**; **verified** no `rdar://45025538`).
 - **Next / Unfinished**:
-  - Test `images/local-0211/shim-boot-0211-2340-adt2340.img` (`~21 px` bars) on device to see if `375x780 pt` avoids `rdar://45025538`; otherwise use `sweetfb_h=2436 sweetfb_aspect=1` (`0210` look, `41 px` bars) or investigate UIKit status bar visual provider override for `375x750 pt` if truly zero bars + zero stretch is required.
+  - Pick daily-driver scaling mode (`0210-scaling` `41 px` bars zero stretch vs `0211-full-bilinear` zero bars ~8% stretch; **proven**: stock iOS 16 UIKit requires an exact real iPhone resolution such as `1125x2436` to avoid `rdar://45025538`). Future option if zero bars + zero stretch is required: investigate how `UIKitCore` selects `_UIStatusBarVisualProvider` for `375x750 pt` (`1125x2250 @3x`).
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.
