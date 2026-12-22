@@ -4770,7 +4770,12 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
   - `sweetfb_h=2340 sweetfb_aspect=1`: `1038x2160+21+0`, ~21 px bars each side (**observed 2026-12-21** via `shim-boot-0211-2340-adt2340.img`: still shows `21 px` bars AND red `rdar://45025538` status bar error).
   - `sweetfb_h=2436 sweetfb_aspect=1`: `998x2160+41+0`, 41 px bars each side (the `0210` look; **verified** no `rdar://45025538`, zero stretch).
   - `sweetfb_h=2436 sweetfb_aspect=0`: `1080x2160+0+0`, full screen but ~8% stretched (**avoid**; **verified** no `rdar://45025538`).
+- **SOLVED on hardware (2026-12-22): Zero black bars, zero stretch, real status bar on `1125x2250` (`18:9`)**:
+  - Found `UIStatusBarVisualProviderClassName` directly adjacent to `rdar://45025538` in iOS 16.7.16 `UIKitCore` (`dyld_shared_cache_arm64.03` `@0x31ca5c4`: `"UIStatusBarVisualProviderClassName"` / `"WARNING: Using overridden status bar visual provider class: %@"`).
+  - Built `D:\x00td-ios16716\ios16-root-vp1125.simg` (separate copy, original `ios16-root.simg` untouched) with `UIStatusBarVisualProviderClassName = "_UIStatusBarVisualProvider_Split1125"` written to both `/private/var/mobile/Library/Preferences/com.apple.UIKit.plist` (`122 B`) and `.GlobalPreferences.plist` (`169 B`, `501:501`, `0644`); `fsck.hfsplus -f -n` passed.
+  - Flashed `ios16-root-vp1125.simg` to `userdata` (`24/24` chunks, `401.116s`) and `images/local-0211/shim-boot-0211-18_9-adt2250.img` (`5988 KB`, `0.227s`) to `boot`.
+  - **Result (observed by user)**: Boots directly to iOS 16 Lock Screen with **no stretch, no black bars, and no `rdar://45025538` error**. Already permanently flashed on `boot` + `userdata`.
 - **Next / Unfinished**:
-  - Pick daily-driver scaling mode (`0210-scaling` `41 px` bars zero stretch vs `0211-full-bilinear` zero bars ~8% stretch; **proven**: stock iOS 16 UIKit requires an exact real iPhone resolution such as `1125x2436` to avoid `rdar://45025538`). Future option if zero bars + zero stretch is required: investigate how `UIKitCore` selects `_UIStatusBarVisualProvider` for `375x750 pt` (`1125x2250 @3x`).
+  - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.
