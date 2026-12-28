@@ -47,7 +47,9 @@ def save(path, data, uid, gid, mode, fmt=plistlib.FMT_BINARY):
 
 def merge_pref(root, name, values):
     """Merge keys into /var/mobile/Library/Preferences/NAME.plist (mobile, 0600)."""
-    path = os.path.join(root, 'private/var/mobile/Library/Preferences', name + '.plist')
+    pref_dir = os.path.join(root, 'private/var/mobile/Library/Preferences')
+    os.makedirs(pref_dir, exist_ok=True)
+    path = os.path.join(pref_dir, name + '.plist')
     data = load(path) if os.path.exists(path) else {}
     data.update(values)
     save(path, data, MOBILE, MOBILE, 0o600)
@@ -123,9 +125,13 @@ def audio(root):
 
 
 def main():
-    if len(sys.argv) != 2 or not os.path.isdir(os.path.join(sys.argv[1], 'System/Library/xpc')):
+    args = sys.argv[1:]
+    x00td_sb = '--x00td-statusbar' in args
+    if x00td_sb:
+        args.remove('--x00td-statusbar')
+    if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
-    root = sys.argv[1]
+    root = args[0]
     launchd(root)
     containers(root)
     activation(root)
@@ -147,6 +153,10 @@ def main():
                            'SilentICDPUpgrade')})
     merge_pref(root, 'com.apple.managedconfiguration.notbackedup', {
         'LockdownActivationIndicatesCloudConfigurationAvailable': False})
+    if x00td_sb:
+        vp = {'UIStatusBarVisualProviderClassName': '_UIStatusBarVisualProvider_Split1125'}
+        merge_pref(root, 'com.apple.UIKit', vp)
+        merge_pref(root, '.GlobalPreferences', vp)
 
 
 if __name__ == '__main__':
