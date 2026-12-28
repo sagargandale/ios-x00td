@@ -74,7 +74,7 @@ jobs:
     # the build moved to macos-15. The Deps step picks the LOWEST Xcode on the
     # image, which is still 15.x there: its iig matches the xnu-8796 IORPC ABI
     # (Xcode 16's iig emits IORPC.kernelContent, which this xnu lacks).
-    runs-on: macos-15
+    runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
