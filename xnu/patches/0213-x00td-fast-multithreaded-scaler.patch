@@ -1,0 +1,384 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -79,6 +79,7 @@
+ #include <IOKit/IOService.h>
+ #include <IOKit/IOUserClient.h>
+ #include <libkern/c++/OSCollectionIterator.h>
++#include <kern/thread.h>
+ #include <kern/thread_call.h>
+ #include <IOKit/IOKitKeys.h>
+ #include <IOKit/IOLib.h>
+@@ -127,7 +128,20 @@
+ static uint16_t sweet_scale_y[4096];
+ static uint8_t  sweet_scale_fx[2048];
+ static uint8_t  sweet_scale_fy[4096];
+-static uint32_t sweet_scale_row[2048];
++static uint32_t sweet_scale_blend[4][2048];
++
++struct SweetScaleJob {
++	const uint8_t *srcBase;
++	uint32_t       srcStride;
++	uint8_t       *dstBase;
++	uint32_t       dstStride;
++	int32_t        sx, sy, dx, dy, w, h;
++	uint32_t       ox0, pw, pwSafe;
++	uint32_t       oy0, oy1;
++	int32_t        srcX0;
++	uint32_t       colFirst, colCount;
++	bool           filter;
++};
+ 
+ static inline uint32_t
+ sweet_lerp32(uint32_t a, uint32_t b, uint32_t t)
+@@ -162,6 +176,14 @@
+ 	int32_t       fOffX, fOffY;             /* logical origin of the panel */
+ 	uint32_t      fOutX, fOutY, fOutW, fOutH; /* scaled panel sub-rectangle */
+ 	bool          fScale;                   /* scale logical canvas to panel */
++	bool          fScaleFilter;             /* true = bilinear, false = nearest */
++	unsigned      fScaleThreads;            /* 1..4 scaler threads (presenter + helpers) */
++	IOLock       *fScaleLock;
++	const SweetScaleJob *fScaleJob;
++	uint64_t      fScaleGen;
++	unsigned      fScaleBusy, fScaleHelpersStarted;
++	void          scaleRows(const SweetScaleJob *job, uint32_t yStart, uint32_t yEnd, uint32_t *blendRow);
++	static void   scaleHelperMain(void *self, wait_result_t result);
+ 	uintptr_t     fPixels;          /* kernel mapping of the panel memory */
+ 	IOMemoryMap  *fMap;
+ 	SweetSurface *fSurface;         /* the panel memory as an IOSurface */
+@@ -332,18 +354,29 @@
+ 		IOLog("SWEET FB: no boot framebuffer\n");
+ 		return false;
+ 	}
+-	int native = 0, scale = 0, aspect = 0;
++	int native = 0, scale = 0, aspect = 0, filter = 1;
+ 	uint32_t logW = SWEET_FB_LOGICAL_W, logH = SWEET_FB_LOGICAL_H;
++	uint32_t scaleThreads = 1;
+ 	PE_parse_boot_argn("sweetfb_native", &native, sizeof(native));
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 	scale = !native;
+ 	aspect = 1;
+ 	logH = 2250;                    /* 18:9 exact match for 1080x2160 at 375 pt width */
++	scaleThreads = 3;
+ #endif
+ 	PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale));
+ 	PE_parse_boot_argn("sweetfb_aspect", &aspect, sizeof(aspect));
+ 	PE_parse_boot_argn("sweetfb_w", &logW, sizeof(logW));
+ 	PE_parse_boot_argn("sweetfb_h", &logH, sizeof(logH));
++	PE_parse_boot_argn("sweetfb_filter", &filter, sizeof(filter));
++	PE_parse_boot_argn("sweetfb_threads", &scaleThreads, sizeof(scaleThreads));
++	if (scaleThreads < 1) {
++		scaleThreads = 1;
++	} else if (scaleThreads > 4) {
++		scaleThreads = 4;
++	}
++	fScaleFilter = (filter != 0);
++	fScaleThreads = scaleThreads;
+ 	if (logW == 0 || logW > 2048) {
+ 		logW = SWEET_FB_LOGICAL_W;
+ 	}
+@@ -387,30 +420,68 @@
+ 			fOutX = (fWidth - fOutW) / 2;
+ 			fOutY = (fHeight - fOutH) / 2;
+ 		}
+-		int64_t maxu = (int64_t)(fLogicalW - 1) << 8;
+-		for (uint32_t ox = 0; ox < fOutW; ox++) {
+-			int64_t u = ((int64_t)(2 * ox + 1) * fLogicalW << 8) / (2 * fOutW) - 128;
+-			if (u < 0) {
+-				u = 0;
+-			} else if (u > maxu) {
+-				u = maxu;
+-			}
+-			sweet_scale_x[ox] = (uint16_t)(u >> 8);
+-			sweet_scale_fx[ox] = (uint8_t)(u & 0xff);
+-		}
+-		int64_t maxv = (int64_t)(fLogicalH - 1) << 8;
+-		for (uint32_t oy = 0; oy < fOutH; oy++) {
+-			int64_t v = ((int64_t)(2 * oy + 1) * fLogicalH << 8) / (2 * fOutH) - 128;
+-			if (v < 0) {
+-				v = 0;
+-			} else if (v > maxv) {
+-				v = maxv;
++		if (fScaleFilter) {
++			int64_t maxu = (int64_t)(fLogicalW - 1) << 8;
++			for (uint32_t ox = 0; ox < fOutW; ox++) {
++				int64_t u = ((int64_t)(2 * ox + 1) * fLogicalW << 8) / (2 * fOutW) - 128;
++				if (u < 0) {
++					u = 0;
++				} else if (u > maxu) {
++					u = maxu;
++				}
++				sweet_scale_x[ox] = (uint16_t)(u >> 8);
++				sweet_scale_fx[ox] = (uint8_t)(u & 0xff);
++			}
++			int64_t maxv = (int64_t)(fLogicalH - 1) << 8;
++			for (uint32_t oy = 0; oy < fOutH; oy++) {
++				int64_t v = ((int64_t)(2 * oy + 1) * fLogicalH << 8) / (2 * fOutH) - 128;
++				if (v < 0) {
++					v = 0;
++				} else if (v > maxv) {
++					v = maxv;
++				}
++				sweet_scale_y[oy] = (uint16_t)(v >> 8);
++				sweet_scale_fy[oy] = (uint8_t)(v & 0xff);
++			}
++		} else {
++			for (uint32_t ox = 0; ox < fOutW; ox++) {
++				uint32_t x = (uint32_t)(((uint64_t)(2 * ox + 1) * fLogicalW) / (2 * fOutW));
++				if (x >= fLogicalW) {
++					x = fLogicalW - 1;
++				}
++				sweet_scale_x[ox] = (uint16_t)x;
++				sweet_scale_fx[ox] = 0;
++			}
++			for (uint32_t oy = 0; oy < fOutH; oy++) {
++				uint32_t y = (uint32_t)(((uint64_t)(2 * oy + 1) * fLogicalH) / (2 * fOutH));
++				if (y >= fLogicalH) {
++					y = fLogicalH - 1;
++				}
++				sweet_scale_y[oy] = (uint16_t)y;
++				sweet_scale_fy[oy] = 0;
++			}
++		}
++		IOLog("SWEET FB: scaling %ux%u -> %ux%u+%u+%u (aspect=%d %s)\n",
++		    fLogicalW, fLogicalH, fOutW, fOutH, fOutX, fOutY, aspect,
++		    fScaleFilter ? "bilinear" : "nearest");
++		if (fScaleThreads > 1) {
++			fScaleLock = IOLockAlloc();
++			if (fScaleLock != NULL) {
++				unsigned started = 0;
++				for (unsigned i = 1; i < fScaleThreads; i++) {
++					thread_t th = THREAD_NULL;
++					if (kernel_thread_start(&AppleCLCD::scaleHelperMain, this, &th) == KERN_SUCCESS) {
++						thread_deallocate(th);
++						started++;
++					}
++				}
++				fScaleThreads = started + 1;
++			} else {
++				fScaleThreads = 1;
+ 			}
+-			sweet_scale_y[oy] = (uint16_t)(v >> 8);
+-			sweet_scale_fy[oy] = (uint8_t)(v & 0xff);
+ 		}
+-		IOLog("SWEET FB: scaling %ux%u -> %ux%u+%u+%u (aspect=%d bilinear)\n",
+-		    fLogicalW, fLogicalH, fOutW, fOutH, fOutX, fOutY, aspect);
++		IOLog("SWEET FB: scaler %u thread(s), filter=%s\n",
++		    fScaleThreads, fScaleFilter ? "bilinear" : "nearest");
+ 	} else {
+ 		/* x rounded down to 4 pixels: the panel window must start 16-byte aligned (MDP fetch) */
+ 		fOffX = ((int32_t)(fLogicalW - fWidth) / 2) & ~3;
+@@ -1199,28 +1270,66 @@
+ 				while (oy0 < fOutH && (int32_t)sweet_scale_y[oy0] < dy) {
+ 					oy0++;
+ 				}
++				uint32_t oy1 = oy0;
++				while (oy1 < fOutH && (int32_t)sweet_scale_y[oy1] < dy + h) {
++					oy1++;
++				}
+ 				uint32_t pw = ox1 - ox0;
+-				if (pw > 0) {
+-					for (uint32_t oy = oy0; oy < fOutH && (int32_t)sweet_scale_y[oy] < dy + h; oy++) {
+-						uint32_t y0 = sweet_scale_y[oy];
+-						uint32_t y1 = ((int32_t)y0 + 1 < dy + h) ? (y0 + 1) : y0;
+-						const uint32_t *sr0 = (const uint32_t *)(src + s->offset +
+-						    (uint64_t)(sy + (int32_t)y0 - dy) * s->bytesPerRow);
+-						const uint32_t *sr1 = (const uint32_t *)(src + s->offset +
+-						    (uint64_t)(sy + (int32_t)y1 - dy) * s->bytesPerRow);
+-						uint32_t fy = sweet_scale_fy[oy];
+-						for (uint32_t i = 0; i < pw; i++) {
+-							uint32_t ox = ox0 + i;
+-							uint32_t x0 = sweet_scale_x[ox];
+-							int32_t ix0 = sx + (int32_t)x0 - dx;
+-							int32_t ix1 = ((int32_t)x0 + 1 < dx + w) ? (ix0 + 1) : ix0;
+-							uint32_t fx = sweet_scale_fx[ox];
+-							uint32_t top = sweet_lerp32(sr0[ix0], sr0[ix1], fx);
+-							uint32_t bot = sweet_lerp32(sr1[ix0], sr1[ix1], fx);
+-							sweet_scale_row[i] = sweet_lerp32(top, bot, fy);
++				uint32_t ph = oy1 - oy0;
++				if (pw > 0 && ph > 0) {
++					uint32_t pwSafe = pw;
++					while (pwSafe > 0 && (int32_t)sweet_scale_x[ox0 + pwSafe - 1] + 1 >= dx + w) {
++						pwSafe--;
++					}
++					int32_t srcX0 = (int32_t)sweet_scale_x[ox0];
++					int32_t lastX0 = (int32_t)sweet_scale_x[ox0 + pw - 1];
++					int32_t lastX1 = (lastX0 + 1 < dx + w) ? (lastX0 + 1) : lastX0;
++					SweetScaleJob job;
++					job.srcBase = (const uint8_t *)(src + s->offset);
++					job.srcStride = s->bytesPerRow;
++					job.dstBase = dst;
++					job.dstStride = fRowBytes;
++					job.sx = sx;
++					job.sy = sy;
++					job.dx = dx;
++					job.dy = dy;
++					job.w = w;
++					job.h = h;
++					job.ox0 = ox0;
++					job.pw = pw;
++					job.pwSafe = pwSafe;
++					job.oy0 = oy0;
++					job.oy1 = oy1;
++					job.srcX0 = srcX0;
++					job.colFirst = (uint32_t)(sx + srcX0 - dx);
++					job.colCount = (uint32_t)(lastX1 - srcX0 + 1);
++					job.filter = fScaleFilter;
++					if (job.colCount <= 2048) {
++						unsigned nThreads = fScaleThreads;
++						if (nThreads <= 1 || fScaleLock == NULL ||
++						    ph < nThreads * 8) {
++							scaleRows(&job, oy0, oy1, sweet_scale_blend[0]);
++						} else {
++							IOLockLock(fScaleLock);
++							if (fScaleHelpersStarted + 1 < nThreads) {
++								IOLockUnlock(fScaleLock);
++								scaleRows(&job, oy0, oy1, sweet_scale_blend[0]);
++							} else {
++								fScaleJob = &job;
++								fScaleBusy = nThreads - 1;
++								fScaleGen++;
++								IOLockWakeup(fScaleLock, &fScaleGen, false);
++								IOLockUnlock(fScaleLock);
++								uint32_t myEnd = oy0 + (uint32_t)(((uint64_t)ph) / nThreads);
++								scaleRows(&job, oy0, myEnd, sweet_scale_blend[0]);
++								IOLockLock(fScaleLock);
++								while (fScaleBusy != 0) {
++									IOLockSleep(fScaleLock, &fScaleBusy, THREAD_UNINT);
++								}
++								fScaleJob = NULL;
++								IOLockUnlock(fScaleLock);
++							}
+ 						}
+-						memcpy((void *)(dst + (uint64_t)(fOutY + oy) * fRowBytes +
+-						    (uint64_t)(fOutX + ox0) * 4), sweet_scale_row, (size_t)pw * 4);
+ 					}
+ 				}
+ 			}
+@@ -1271,6 +1380,127 @@
+ 	}
+ }
+ 
++void
++AppleCLCD::scaleRows(const SweetScaleJob *job, uint32_t yStart, uint32_t yEnd, uint32_t *blendRow)
++{
++	const uint8_t *srcBase = job->srcBase;
++	uint32_t srcStride = job->srcStride;
++	uint8_t *dstBase = job->dstBase;
++	uint32_t dstStride = job->dstStride;
++	int32_t sy = job->sy, dy = job->dy, h = job->h;
++	uint32_t ox0 = job->ox0, pw = job->pw, pwSafe = job->pwSafe;
++	int32_t srcX0 = job->srcX0;
++	uint32_t colFirst = job->colFirst, colCount = job->colCount;
++	uint32_t outX = fOutX + ox0, outY = fOutY;
++
++	if (!job->filter) {
++		for (uint32_t oy = yStart; oy < yEnd; oy++) {
++			uint32_t y0 = sweet_scale_y[oy];
++			const uint32_t * __restrict row = (const uint32_t *)(srcBase +
++			    (uint64_t)(sy + (int32_t)y0 - dy) * srcStride) + colFirst;
++			uint32_t * __restrict out = (uint32_t *)(dstBase +
++			    (uint64_t)(outY + oy) * dstStride + (uint64_t)outX * 4);
++			for (uint32_t i = 0; i < pw; i++) {
++				out[i] = row[(int32_t)sweet_scale_x[ox0 + i] - srcX0];
++			}
++		}
++		return;
++	}
++
++	for (uint32_t oy = yStart; oy < yEnd; oy++) {
++		uint32_t y0 = sweet_scale_y[oy];
++		uint32_t fy = sweet_scale_fy[oy];
++		const uint32_t * __restrict sr0 = (const uint32_t *)(srcBase +
++		    (uint64_t)(sy + (int32_t)y0 - dy) * srcStride) + colFirst;
++		const uint32_t * __restrict from;
++		if (fy == 0 || (int32_t)y0 + 1 >= dy + h) {
++			from = sr0;
++		} else {
++			const uint32_t * __restrict sr1 = (const uint32_t *)(srcBase +
++			    (uint64_t)(sy + (int32_t)y0 + 1 - dy) * srcStride) + colFirst;
++			uint32_t * __restrict mix = blendRow;
++			for (uint32_t c = 0; c < colCount; c++) {
++				uint32_t a = sr0[c], b = sr1[c];
++				mix[c] = (a == b) ? a : sweet_lerp32(a, b, fy);
++			}
++			from = mix;
++		}
++		uint32_t * __restrict out = (uint32_t *)(dstBase +
++		    (uint64_t)(outY + oy) * dstStride + (uint64_t)outX * 4);
++		for (uint32_t i = 0; i < pwSafe; i++) {
++			uint32_t ox = ox0 + i;
++			uint32_t c = (uint32_t)((int32_t)sweet_scale_x[ox] - srcX0);
++			uint32_t fx = sweet_scale_fx[ox];
++			uint32_t a = from[c];
++			if (fx == 0) {
++				out[i] = a;
++			} else {
++				uint32_t b = from[c + 1];
++				out[i] = (a == b) ? a : sweet_lerp32(a, b, fx);
++			}
++		}
++		for (uint32_t i = pwSafe; i < pw; i++) {
++			uint32_t c = (uint32_t)((int32_t)sweet_scale_x[ox0 + i] - srcX0);
++			out[i] = from[c];
++		}
++	}
++}
++
++void
++AppleCLCD::scaleHelperMain(void *self, wait_result_t result __unused)
++{
++	AppleCLCD *fb = (AppleCLCD *)self;
++	unsigned index;
++	uint64_t done = 0;
++
++	IOLockLock(fb->fScaleLock);
++	index = fb->fScaleHelpersStarted++;
++	IOLockUnlock(fb->fScaleLock);
++
++	for (;;) {
++		const SweetScaleJob *job;
++		uint32_t oy0, oy1, ph, yStart, yEnd;
++		unsigned nThreads;
++
++		IOLockLock(fb->fScaleLock);
++		while (fb->fScaleGen == done) {
++			IOLockSleep(fb->fScaleLock, &fb->fScaleGen, THREAD_UNINT);
++		}
++		done = fb->fScaleGen;
++		job = fb->fScaleJob;
++		nThreads = fb->fScaleThreads;
++		IOLockUnlock(fb->fScaleLock);
++
++		if (job == NULL || nThreads <= 1) {
++			IOLockLock(fb->fScaleLock);
++			if (fb->fScaleBusy > 0) {
++				fb->fScaleBusy--;
++				if (fb->fScaleBusy == 0) {
++					IOLockWakeup(fb->fScaleLock, &fb->fScaleBusy, true);
++				}
++			}
++			IOLockUnlock(fb->fScaleLock);
++			continue;
++		}
++		oy0 = job->oy0;
++		oy1 = job->oy1;
++		ph = oy1 - oy0;
++		yStart = oy0 + (uint32_t)(((uint64_t)ph * (index + 1)) / nThreads);
++		yEnd = oy0 + (uint32_t)(((uint64_t)ph * (index + 2)) / nThreads);
++		if (yEnd > yStart && index + 1 < 4) {
++			fb->scaleRows(job, yStart, yEnd, sweet_scale_blend[index + 1]);
++		}
++		IOLockLock(fb->fScaleLock);
++		if (fb->fScaleBusy > 0) {
++			fb->fScaleBusy--;
++			if (fb->fScaleBusy == 0) {
++				IOLockWakeup(fb->fScaleLock, &fb->fScaleBusy, true);
++			}
++		}
++		IOLockUnlock(fb->fScaleLock);
++	}
++}
++
+ bool
+ IOMobileFramebufferUserClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
+ {

@@ -56,7 +56,7 @@ def merge_pref(root, name, values):
     print('pref', name, sorted(values))
 
 
-def launchd(root):
+def launchd(root, disable_looping=False):
     path = os.path.join(root, 'System/Library/xpc/launchd.plist')
     st = os.stat(path)
     plist = load(path)
@@ -66,11 +66,14 @@ def launchd(root):
         if '_PanicOnCrash' in job:
             job['_PanicOnCrasX'] = job.pop('_PanicOnCrash')
             renamed += 1
-    removed = [k for k, j in jobs.items() if j.get('Label') == 'com.apple.CommCenter']
+    drop = {'com.apple.CommCenter'}
+    if disable_looping:
+        drop |= {'com.apple.bluetoothd', 'com.apple.fairplayd.H2'}
+    removed = [k for k, j in jobs.items() if j.get('Label') in drop]
     for k in removed:
         del jobs[k]
     save(path, plist, st.st_uid, st.st_gid, st.st_mode & 0o7777)
-    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} CommCenter jobs removed')
+    print(f'launchd.plist: {renamed} _PanicOnCrash renamed, {len(removed)} jobs removed ({", ".join(sorted(drop))})')
 
 
 def containers(root):
@@ -129,10 +132,13 @@ def main():
     x00td_sb = '--x00td-statusbar' in args
     if x00td_sb:
         args.remove('--x00td-statusbar')
+    disable_looping = '--disable-looping-daemons' in args
+    if disable_looping:
+        args.remove('--disable-looping-daemons')
     if len(args) != 1 or not os.path.isdir(os.path.join(args[0], 'System/Library/xpc')):
         sys.exit(__doc__)
     root = args[0]
-    launchd(root)
+    launchd(root, disable_looping=disable_looping)
     containers(root)
     activation(root)
     audio(root)

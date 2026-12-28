@@ -1392,6 +1392,19 @@ assert not sc_low and fb_low == (1080, 2160, 0, 0) and hid_low == (1080, 2400, 0
 PY
 echo "ok   0212 syncs disp0 canvas and SweetHID math (1125x2250->1080x2160+0+0, 2340->1038x2160+21+0, 2436->998x2160+41+0)"
 
+echo "== X00TD-SCALER: fast multi-threaded separable scaler + nearest mode (0213) =="
+P213="xnu/patches/0213-x00td-fast-multithreaded-scaler.patch"
+python3 tools/check_patch.py "$P213" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:PE_parse_boot_argn("sweetfb_filter"' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:PE_parse_boot_argn("sweetfb_threads"' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:scaleThreads = 3;' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:AppleCLCD::scaleRows(' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:AppleCLCD::scaleHelperMain(' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:kernel_thread_start(&AppleCLCD::scaleHelperMain' \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_scale_blend[4][2048]' \
+	--added-lacks 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_scale_row[2048]'
+echo "ok   0213 ships separable direct-write scaler, sweetfb_threads=3, and sweetfb_filter"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

@@ -4780,7 +4780,16 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
   - Flashed `images/local-0211/shim-boot-0211-18_9-fast.img` (`sweetlog=0 sweetfb_hz=30`, `5988 KB`, `0.223s`) to `boot`.
   - Built `/root/ios16-root-23g-vp1125.simg` (`12,145,436,624 B`, `23000M` = `24.12 GB` decimal / `22.46 GiB`, safely below `userdata`'s `24,222,088,704 B`), passed `fsck.hfsplus -f -n` (`23G` total, `12G` used, `11G` free), and flashed to `userdata` (`24/24` chunks, `576.664s`).
   - **Result (observed by user)**: Boots cleanly and Settings → General → About shows **`11 GB` free space** (up from ~4 GB on the `16G` image). Deleted superseded `D:\x00td-ios16716\ios16-root.simg` and `D:\x00td-lineage` to free `D:\`.
+- **Implemented (`0213` + `tools/sweet-root-tweaks.py`, pending CI & device test)**:
+  - `xnu/patches/0213-x00td-fast-multithreaded-scaler.patch` (mirrored in `drivers/display/SweetFramebuffer.cpp`):
+    - Replaced single-threaded 3-lerp scalar loop + `sweet_scale_row[2048]`/`memcpy()` with separable vertical-then-horizontal bilinear scaling writing directly to `dst`, skipping vertical lerp when `fy==0` or at the bottom edge, skipping horizontal lerp when `fx==0` or `a==b`, and hoisting bounds checks via `pwSafe`.
+    - Added per-thread `sweet_scale_blend[4][2048]` buffers and `IOLock`-synchronized helper threads (`sweetfb_threads=N`, default `3` on `X00TD`, clamped `1..4`, falls back to single-threaded for tiny rects or before helpers start).
+    - Added `sweetfb_filter=0` boot-arg for center-sampled nearest-neighbor fast path (default `1` = bilinear).
+  - Local verification (observed): `check_patch.py` passed (`1 file(s), 7 hunk(s), all hunk counts exact`); `patch -p1 --dry-run` and apply clean on `/root/bt207/xnu`; `clang++-18 -fsyntax-only -ferror-limit=0` gave `non_meta=0` diagnostics in `SweetFramebuffer.cpp` (only upstream `OSDefineMetaClassAndStructors` `does not refer to a value` / `EXPORT_HDRS` quirks). Host C benchmark (`1125x2250 -> 1080x2160`, single-threaded `-O2` on WSL host, not device numbers): `ref=12.18ms`, `fast_bilinear=5.56ms (2.19x)`, `nearest=1.48ms (8.25x)`; max channel diff `<= 1` LSB full-frame & subrect, `1x1` corner exact match.
+  - `tools/sweet-root-tweaks.py`: Added `--disable-looping-daemons` flag to remove `com.apple.bluetoothd` (`KeepAlive={'SuccessfulExit': False}`) and `com.apple.fairplayd.H2` (`KeepAlive=True`) from `launchd.plist` (verified labels inside `/root/ios16-root-23g.img`; observed `23x` exec relaunches each in `boot27`).
+  - `tests/run_tests.sh`: Added `check_patch.py` assertions for `0213`.
+  - **Note on HS200 `192 MHz`**: Patches `0205`/`0206` already implement `x00tdhs200=192` with fallback to `100 MHz`; the current `shim-boot-0211-18_9-fast.img` explicitly passes `x00tdhs200=100`, so `192 MHz` tuning should be tested separately after `0213`.
 - **Next / Unfinished**:
-  - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
+  - Build/test `0213` CI kernel image (`sweetfb_threads=3`, `sweetfb_filter=1` and optional `sweetfb_filter=0` comparison) on hardware.
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.
