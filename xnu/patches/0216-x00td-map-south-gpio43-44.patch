@@ -1,0 +1,17 @@
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -1771,8 +1771,14 @@
+ 		whyred_arm_reboot_watchdog();
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	/* X00TD gpio_keys: vol_down=GPIO43 (0x2b000), vol_up=GPIO44 (0x2c000) in SOUTH. */
++	south = ml_io_map_unmappable(WHYRED_TLMM_BASE + WHYRED_TLMM_SOUTH,
++	    0x40000, VM_WIMG_IO);
++#else
+ 	south = ml_io_map_unmappable(WHYRED_TLMM_BASE + WHYRED_TLMM_SOUTH,
+ 	    0x10000, VM_WIMG_IO);
++#endif
+ 	north = ml_io_map_unmappable(WHYRED_TLMM_BASE + WHYRED_TLMM_NORTH,
+ 	    0x50000, VM_WIMG_IO);
+ 	if (south == 0 || north == 0) {

@@ -1419,6 +1419,12 @@ python3 tools/check_patch.py "$P215" -q \
 	--added-lacks 'bsd/dev/santoni_touch.c:X00TD_SPMI_CNFG_PA'
 echo "ok   0214 reverts 0213; 0215 adds GPIO43/44 + SPMI v3 core+0x800 + debounce"
 
+echo "== X00TD-KEYS-MAP: map TLMM SOUTH 0x40000 for GPIO43/44 (0216) =="
+P216="xnu/patches/0216-x00td-map-south-gpio43-44.patch"
+python3 tools/check_patch.py "$P216" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:0x40000, VM_WIMG_IO'
+echo "ok   0216 maps TLMM SOUTH 0x40000 covering GPIO43 (0x2b000) and GPIO44 (0x2c000)"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

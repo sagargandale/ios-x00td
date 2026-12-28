@@ -4799,6 +4799,12 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - Verified from `dumps/dt_base.tar` and `dumps/twrp_dmesg.txt`: `X00TD` SPMI arbiter is **v3 (`0x30000000`)** (`core=0x0800f000`, `obsrvr=0x09400000`, `cnfg=0x0800a000`, `ee=0`). **Root cause of `boot28` `SError`**: `0209` read `cnfg + 0x800 + 4*i` (`0x0800a800`) instead of `PMIC_ARB_REG_CHNL(i)` at `core + 0x800 + 4*i` (`0x0800f800`). Removed `cnfg` mapping and switched lookup to `core + 0x800` (bounded by `apids` up to `512`).
     - Added `sweetkeys_spmi=0|1` boot-arg (default `1` when `sweetkeys=1`) for clean GPIO-only vs GPIO+SPMI isolation, plus 2-sample (`40 ms`) debounce for all 3 buttons (`0` power, `1` vol_up, `2` vol_down).
   - Note: test unit's physical `Volume Down` switch is broken (`Volume Up + Power` enters Fastboot), so `vol_down` is implemented from DT facts and will be noted as untested mechanically unless verified via logs/hardware repair.
+  - **Hardware test (2026-12-28, CI `52274687041` `success` on `macos-15-intel`, `ede9f07`)**:
+    - `shim-boot-0215-keys.img` (`sweetkeys=1 sweetkeys_spmi=1`): screen went black (no lockscreen).
+    - `shim-boot-0215-gpio-only.img` (`sweetkeys=1 sweetkeys_spmi=0`): **still hit `early panic`!**
+    - **ACTUAL ROOT CAUSE (found in `santoni_touch.c:1774`)**: `south` was mapped with size **`0x10000`** (`GPIO 0..15`), so `pin_setup(&x00td_vol_up, south, 44)` (`0x2c000`) and `pin_setup(&x00td_vol_down, south, 43)` (`0x2b000`) both read **past the end of the mapped `south` page** — that also explains `boot28`'s panic before SPMI was even touched!
+- **Implemented (`0216`, pending CI & device test)**:
+  - `xnu/patches/0216-x00td-map-south-gpio43-44.patch` (mirrored to `drivers/touch/santoni_touch.c`): expand `X00TD` TLMM `SOUTH` mapping from `0x10000` to **`0x40000`** (X00TD DT `south` tile size is `0x300000`), covering both `GPIO 43` (`0x2b000`) and `GPIO 44` (`0x2c000`).
 - **Next / Unfinished**:
-  - Build/test `0215` CI image with `sweetkeys=1 sweetkeys_spmi=1` (and `sweetkeys_spmi=0` fallback if SPMI v3 still faults).
+  - Build/test `0216` with `sweetkeys=1 sweetkeys_spmi=1` (and `sweetkeys_spmi=0` fallback).
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.
