@@ -4789,7 +4789,16 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
   - `tools/sweet-root-tweaks.py`: Added `--disable-looping-daemons` flag to remove `com.apple.bluetoothd` (`KeepAlive={'SuccessfulExit': False}`) and `com.apple.fairplayd.H2` (`KeepAlive=True`) from `launchd.plist` (verified labels inside `/root/ios16-root-23g.img`; observed `23x` exec relaunches each in `boot27`).
   - `tests/run_tests.sh`: Added `check_patch.py` assertions for `0213`.
   - **Note on HS200 `192 MHz`**: Patches `0205`/`0206` already implement `x00tdhs200=192` with fallback to `100 MHz`; the current `shim-boot-0211-18_9-fast.img` explicitly passes `x00tdhs200=100`, so `192 MHz` tuning should be tested separately after `0213`.
+  - **Hardware test (2026-12-28, CI `52242460178` `success`)**:
+    - First repacked `shim-boot-0213-fast.img` hit two packaging bugs: `dtb_diff=1990` (trailing bytes counted in `ksize`) and stale `0211` `SWEETXNU` segment table (`7` entries shifted by `0x8000` for `sweet_scale_blend[4][2048]`, bounced back to Fastboot). Also noted CI `x00td-boot-img` shipped a minimal `7328 B` ADT (`0x1ca0`, `rsize=0`) instead of `0211-fast`'s `10016 B` ADT (`0x2720`, `rsize=50`).
+    - Fixed image (`seg_table=CI_EXACT`, `dtb_diff=0`, `10016 B` `1125x2250` ADT) booted, **but user observed visual glitches, still slow UI, and touch not working properly** (likely 3 scaling threads contending with DSX bit-bang busy-spin on 4 Gold cores). Rolled back immediately to `shim-boot-0211-18_9-fast.img`.
+- **Implemented (`0214` revert + `0215` physical buttons, pending CI & device test)**:
+  - `xnu/patches/0214-x00td-revert-0213-scaler.patch` (mirrored to `drivers/display/SweetFramebuffer.cpp`): exact revert of `0213` so CI keeps the proven `0212`/`0211-18_9-fast.img` display/touch behavior.
+  - `xnu/patches/0215-x00td-gpio-vol-and-spmi-v3-fix.patch` (`bsd/dev/santoni_touch.c`):
+    - Verified from `dumps/x00td_dt.tar` and Linux `pinctrl-sdm660.c`: `vol_up` = TLMM `SOUTH` `GPIO 44` (active-low, `key=1`), `vol_down` = TLMM `SOUTH` `GPIO 43` (active-low, `key=2`, previously missing).
+    - Verified from `dumps/dt_base.tar` and `dumps/twrp_dmesg.txt`: `X00TD` SPMI arbiter is **v3 (`0x30000000`)** (`core=0x0800f000`, `obsrvr=0x09400000`, `cnfg=0x0800a000`, `ee=0`). **Root cause of `boot28` `SError`**: `0209` read `cnfg + 0x800 + 4*i` (`0x0800a800`) instead of `PMIC_ARB_REG_CHNL(i)` at `core + 0x800 + 4*i` (`0x0800f800`). Removed `cnfg` mapping and switched lookup to `core + 0x800` (bounded by `apids` up to `512`).
+    - Added `sweetkeys_spmi=0|1` boot-arg (default `1` when `sweetkeys=1`) for clean GPIO-only vs GPIO+SPMI isolation, plus 2-sample (`40 ms`) debounce for all 3 buttons (`0` power, `1` vol_up, `2` vol_down).
+  - Note: test unit's physical `Volume Down` switch is broken (`Volume Up + Power` enters Fastboot), so `vol_down` is implemented from DT facts and will be noted as untested mechanically unless verified via logs/hardware repair.
 - **Next / Unfinished**:
-  - Build/test `0213` CI kernel image (`sweetfb_threads=3`, `sweetfb_filter=1` and optional `sweetfb_filter=0` comparison) on hardware.
-  - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
+  - Build/test `0215` CI image with `sweetkeys=1 sweetkeys_spmi=1` (and `sweetkeys_spmi=0` fallback if SPMI v3 still faults).
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.

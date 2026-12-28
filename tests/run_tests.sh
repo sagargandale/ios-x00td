@@ -1405,6 +1405,20 @@ python3 tools/check_patch.py "$P213" -q \
 	--added-lacks 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_scale_row[2048]'
 echo "ok   0213 ships separable direct-write scaler, sweetfb_threads=3, and sweetfb_filter"
 
+echo "== X00TD-KEYS: revert 0213 (0214), GPIO43/44 + SPMI v3 core+0x800 (0215) =="
+P214="xnu/patches/0214-x00td-revert-0213-scaler.patch"
+P215="xnu/patches/0215-x00td-gpio-vol-and-spmi-v3-fix.patch"
+python3 tools/check_patch.py "$P214" -q \
+	--added-contains 'iokit/Kernel/arm/SweetFramebuffer.cpp:sweet_scale_row[2048]'
+python3 tools/check_patch.py "$P215" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:#define X00TD_GPIO_VOL_DOWN' \
+	--added-contains 'bsd/dev/santoni_touch.c:x00td_mmio_rd(core + 0x800u + 4u * i)' \
+	--added-contains 'bsd/dev/santoni_touch.c:PE_parse_boot_argn("sweetkeys_spmi"' \
+	--added-contains 'bsd/dev/santoni_touch.c:x00td_key_debounce(' \
+	--added-contains 'bsd/dev/santoni_touch.c:sweet_hid_key(key, raw);' \
+	--added-lacks 'bsd/dev/santoni_touch.c:X00TD_SPMI_CNFG_PA'
+echo "ok   0214 reverts 0213; 0215 adds GPIO43/44 + SPMI v3 core+0x800 + debounce"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
