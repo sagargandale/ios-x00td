@@ -1,0 +1,548 @@
+--- a/bsd/dev/santoni_touch.c
++++ b/bsd/dev/santoni_touch.c
+@@ -96,7 +96,15 @@
+ #define X00TD_SPMI_CORE_PA	0x0800f000ULL
+ #define X00TD_SPMI_OBS_PA	0x09400000ULL
+ #define X00TD_SPMI_PON_PPID	0x008u
++#define X00TD_SPMI_SMB_CHGR	0x010u
++#define X00TD_SPMI_SMB_USB	0x013u
++#define X00TD_SPMI_FG_SOC	0x040u
++#define X00TD_SPMI_FG_INFO	0x041u
++#define X00TD_SPMI_RTC_RW	0x060u
+ #define X00TD_SPMI_PON_RT	0x0810u
++#define X00TD_SPMI_RTC_READ	0x6048u
++/* Exact offset captured 2026-12-28 in TWRP: date -u 1798458454 - rtc0 1797092 */
++#define X00TD_RTC_DEFAULT_OFF	1796661362u
+ #else
+ #define WHYRED_SDA		2
+ #define WHYRED_SCL		3
+@@ -1070,12 +1078,42 @@
+ static struct touch_pin touch_irq;
+ static int touch_irq_ready;
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
++enum {
++	X00TD_LANE_PON = 0,
++	X00TD_LANE_SMB_CHGR,
++	X00TD_LANE_SMB_USB,
++	X00TD_LANE_FG_SOC,
++	X00TD_LANE_FG_INFO,
++	X00TD_LANE_RTC_RW,
++	X00TD_LANE_COUNT
++};
++
++static const uint16_t x00td_lane_ppid[X00TD_LANE_COUNT] = {
++	X00TD_SPMI_PON_PPID,
++	X00TD_SPMI_SMB_CHGR,
++	X00TD_SPMI_SMB_USB,
++	X00TD_SPMI_FG_SOC,
++	X00TD_SPMI_FG_INFO,
++	X00TD_SPMI_RTC_RW,
++};
++
+ static struct touch_pin x00td_vol_up;
+ static struct touch_pin x00td_vol_down;
+ static int x00td_vol_ready;
+-static vm_offset_t x00td_pon_obs;
++static volatile uint32_t x00td_spmi_lock;
++static int x00td_spmi_tried, x00td_spmi_ok;
++static uint32_t x00td_arb_ver, x00td_arb_feat, x00td_map0;
++static uint16_t x00td_lane_apid[X00TD_LANE_COUNT] = {
++	0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu
++};
++static vm_offset_t x00td_lane_obs[X00TD_LANE_COUNT];
++static uint8_t x00td_lane_poison[X00TD_LANE_COUNT];
+ static int x00td_keys_sleep_chan;
+ static int x00td_keys_started;
++static int x00td_rtc_synced;
++
++int x00td_spmi_init(void);
++int x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+ 
+ static uint32_t
+ x00td_mmio_rd(vm_offset_t addr)
+@@ -1085,42 +1123,211 @@
+ 	return v;
+ }
+ 
+-static void
+-x00td_keys_wait(unsigned ms)
++static inline void
++x00td_spmi_acquire(void)
+ {
+-	uint64_t deadline;
++	while (__sync_lock_test_and_set(&x00td_spmi_lock, 1u) != 0u) {
++		__asm__ volatile("yield" ::: "memory");
++	}
++}
+ 
+-	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
+-	(void)assert_wait_deadline(&x00td_keys_sleep_chan, THREAD_UNINT, deadline);
+-	thread_block(THREAD_CONTINUE_NULL);
++static inline void
++x00td_spmi_release(void)
++{
++	__sync_lock_release(&x00td_spmi_lock);
+ }
+ 
+ static int
+-x00td_pon_read(uint8_t *out)
++x00td_ppid_to_lane(unsigned ppid)
++{
++	for (int l = 0; l < X00TD_LANE_COUNT; l++) {
++		if (x00td_lane_ppid[l] == ppid) {
++			return l;
++		}
++	}
++	return -1;
++}
++
++/*
++ * Shared read-only SPMI PMIC arbiter v3 (0x30000000) observer engine.
++ * On boot36, core+0x4 returned 3 (NOT 512), so clamping the scan to core+0x4
++ * missed SID0 PON (0x008). Scanning all 512 PMIC_ARB_REG_CHNL slots inside
++ * core+0x800..0xffc (exact 4 KiB core block in X00TD DT) finds PON, FG gen3,
++ * SMB2, and RTC in one pass. Only EXT_READL commands are ever issued.
++ */
++int
++x00td_spmi_init(void)
++{
++	vm_offset_t core;
++	uint32_t on = 1;
++
++	(void)PE_parse_boot_argn("sweetkeys_spmi", &on, sizeof(on));
++	if (!on) {
++		return -1;
++	}
++	x00td_spmi_acquire();
++	if (x00td_spmi_tried) {
++		int ok = x00td_spmi_ok;
++		x00td_spmi_release();
++		return ok ? 0 : -1;
++	}
++	x00td_spmi_tried = 1;
++	core = ml_io_map_unmappable(X00TD_SPMI_CORE_PA, 0x1000, VM_WIMG_IO);
++	if (core == 0) {
++		x00td_spmi_release();
++		printf("X00TD SPMI: core map failed\n");
++		return -1;
++	}
++	x00td_arb_ver = x00td_mmio_rd(core + 0x0u);
++	x00td_arb_feat = x00td_mmio_rd(core + 0x4u);
++	if (x00td_arb_ver < 0x20000000u || x00td_arb_ver >= 0x40000000u) {
++		x00td_spmi_release();
++		printf("X00TD SPMI: unsupported arb=0x%x feat=0x%x\n",
++		    x00td_arb_ver, x00td_arb_feat);
++		return -1;
++	}
++	for (uint32_t i = 0; i < 512u; i++) {
++		uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
++		if (m == 0) {
++			continue;
++		}
++		if (x00td_map0 == 0) {
++			x00td_map0 = m;
++		}
++		unsigned ppid = (m >> 8) & 0xfffu;
++		int lane = x00td_ppid_to_lane(ppid);
++		if (lane >= 0 && x00td_lane_apid[lane] == 0xffffu) {
++			x00td_lane_apid[lane] = (uint16_t)i;
++		}
++	}
++	for (int l = 0; l < X00TD_LANE_COUNT; l++) {
++		if (x00td_lane_apid[l] < 512u) {
++			x00td_lane_obs[l] = ml_io_map_unmappable(
++			    X00TD_SPMI_OBS_PA + 0x8000ULL * x00td_lane_apid[l],
++			    0x1000, VM_WIMG_IO);
++		}
++	}
++	x00td_spmi_ok = 1;
++	x00td_spmi_release();
++	printf("X00TD SPMI: v3 arb=0x%x feat=0x%x map0=0x%08x apids pon=%u smb=%u/%u fg=%u/%u rtc=%u\n",
++	    x00td_arb_ver, x00td_arb_feat, x00td_map0,
++	    x00td_lane_apid[X00TD_LANE_PON],
++	    x00td_lane_apid[X00TD_LANE_SMB_CHGR],
++		x00td_lane_apid[X00TD_LANE_SMB_USB],
++	    x00td_lane_apid[X00TD_LANE_FG_SOC],
++	    x00td_lane_apid[X00TD_LANE_FG_INFO],
++	    x00td_lane_apid[X00TD_LANE_RTC_RW]);
++	return 0;
++}
++
++int
++x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+ {
++	int lane;
++	vm_offset_t obs;
+ 	uint64_t span, end;
+-	uint32_t cmd = (1u << 27) | ((X00TD_SPMI_PON_RT & 0xffu) << 4);
++	uint32_t cmd;
+ 
+-	if (!x00td_pon_obs) {
+-		return EIO;
++	if (!out || sid != 0 || addr > 0xffffu) {
++		return -1;
+ 	}
++	lane = x00td_ppid_to_lane((sid << 8) | (addr >> 8));
++	if (lane < 0) {
++		return -1;
++	}
++	if (!x00td_spmi_tried && x00td_spmi_init() != 0) {
++		return -1;
++	}
++	x00td_spmi_acquire();
++	obs = x00td_lane_obs[lane];
++	if (!x00td_spmi_ok || obs == 0 || x00td_lane_poison[lane]) {
++		x00td_spmi_release();
++		return -1;
++	}
++	cmd = (1u << 27) | ((addr & 0xffu) << 4);
+ 	__asm__ volatile("dmb oshst" ::: "memory");
+-	*(volatile uint32_t *)x00td_pon_obs = cmd;
++	*(volatile uint32_t *)obs = cmd;
+ 	__asm__ volatile("dsb osh" ::: "memory");
+ 	nanoseconds_to_absolutetime(1000000ULL, &span);
+ 	end = mach_absolute_time() + span;
+ 	while (mach_absolute_time() < end) {
+-		uint32_t st = x00td_mmio_rd(x00td_pon_obs + 0x08u);
++		uint32_t st = x00td_mmio_rd(obs + 0x08u);
+ 		if (st & 1u) {
+ 			if (st & 0x0eu) {
+-				return EIO;
++				x00td_spmi_release();
++				return -1;
+ 			}
+-			*out = (uint8_t)x00td_mmio_rd(x00td_pon_obs + 0x18u);
++			*out = (uint8_t)x00td_mmio_rd(obs + 0x18u);
++			x00td_spmi_release();
+ 			return 0;
+ 		}
+ 		__asm__ volatile("yield" ::: "memory");
+ 	}
+-	return ETIMEDOUT;
++	x00td_lane_poison[lane] = 1;
++	x00td_spmi_release();
++	printf("X00TD SPMI: timeout sid=%u addr=0x%04x lane=%d disabled\n",
++	    sid, addr, lane);
++	return -1;
++}
++
++static void
++x00td_rtc_sync(void)
++{
++	uint32_t en = 1, off = X00TD_RTC_DEFAULT_OFF;
++	uint32_t prev = 0, cur = 0;
++	int ok = 0;
++
++	if (x00td_rtc_synced) {
++		return;
++	}
++	x00td_rtc_synced = 1;
++	(void)PE_parse_boot_argn("sweetrtc", &en, sizeof(en));
++	if (!en) {
++		printf("X00TD RTC: disabled (sweetrtc=0)\n");
++		return;
++	}
++	(void)PE_parse_boot_argn("sweetrtc_off", &off, sizeof(off));
++	for (int attempt = 0; attempt < 4; attempt++) {
++		uint8_t b[4];
++		if (x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 0, &b[0]) ||
++		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 1, &b[1]) ||
++		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 2, &b[2]) ||
++		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 3, &b[3])) {
++			printf("X00TD RTC: SPMI read failed\n");
++			return;
++		}
++		cur = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
++		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
++		if (attempt > 0 && cur == prev) {
++			ok = 1;
++			break;
++		}
++		prev = cur;
++	}
++	if (!ok) {
++		printf("X00TD RTC: unstable read (last=%u)\n", cur);
++		return;
++	}
++	uint64_t epoch = (uint64_t)cur + (uint64_t)off;
++	clock_set_calendar_microtime((clock_sec_t)epoch, 0);
++	printf("X00TD RTC: raw=%u off=%u -> epoch=%llu\n",
++	    cur, off, (unsigned long long)epoch);
++}
++
++static void
++x00td_keys_wait(unsigned ms)
++{
++	uint64_t deadline;
++
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&x00td_keys_sleep_chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static int
++x00td_pon_read(uint8_t *out)
++{
++	return x00td_spmi_read(0, X00TD_SPMI_PON_RT, out) == 0 ? 0 : EIO;
+ }
+ 
+ static void
+@@ -1153,9 +1360,9 @@
+ 	unsigned pon_errs = 0;
+ 
+ 	printf("X00TD KEYS: polling thread started (pon=%d vol_up=%d vol_down=%d)\n",
+-	    x00td_pon_obs != 0, x00td_vol_ready, x00td_vol_ready);
++	    x00td_lane_obs[X00TD_LANE_PON] != 0, x00td_vol_ready, x00td_vol_ready);
+ 	for (;;) {
+-		if (x00td_pon_obs) {
++		if (x00td_lane_obs[X00TD_LANE_PON] != 0) {
+ 			uint8_t pon = 0;
+ 			if (x00td_pon_read(&pon) == 0) {
+ 				int now = (pon & 1u) ? 1 : 0;
+@@ -1183,9 +1390,6 @@
+ x00td_keys_init(vm_offset_t south)
+ {
+ 	uint32_t on = 1, spmi_on = 1;
+-	vm_offset_t core;
+-	uint32_t arb_ver = 0, apids = 0, map0 = 0;
+-	uint16_t pon_apid = 0xffffu;
+ 	thread_t thread;
+ 
+ 	if (x00td_keys_started) {
+@@ -1201,48 +1405,12 @@
+ 	pin_setup(&x00td_vol_up, south, X00TD_GPIO_VOL_UP);
+ 	pin_setup(&x00td_vol_down, south, X00TD_GPIO_VOL_DOWN);
+ 	x00td_vol_ready = 1;
+-	if (spmi_on) {
+-		/*
+-		 * PMIC arbiter v2/v3 (X00TD is v3, 0x30000000): the PPID->APID
+-		 * map table PMIC_ARB_REG_CHNL(i) lives at core + 0x800 + 4*i
+-		 * (0x0800f800..0x0800fffc), NOT cnfg + 0x800 (0x0800a800).
+-		 * Reading cnfg + 0x800 triggered SError on boot28.
+-		 */
+-		core = ml_io_map_unmappable(X00TD_SPMI_CORE_PA, 0x1000, VM_WIMG_IO);
+-		if (core) {
+-			arb_ver = x00td_mmio_rd(core + 0x0u);
+-			apids = x00td_mmio_rd(core + 0x4u) & 0x7ffu;
+-			uint32_t max_i = (apids > 0 && apids <= 512u) ? apids : 512u;
+-			if (arb_ver >= 0x20000000u && arb_ver < 0x40000000u) {
+-				for (uint32_t i = 0; i < max_i; i++) {
+-					uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
+-					if (!map0 && m != 0) {
+-						map0 = m;
+-					}
+-					if (m != 0 && ((m >> 8) & 0xfffu) == X00TD_SPMI_PON_PPID) {
+-						pon_apid = (uint16_t)i;
+-						break;
+-					}
+-				}
+-				if (pon_apid == 0xffffu) {
+-					for (uint32_t i = 0; i < max_i; i++) {
+-						uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
+-						if (m != 0 && (m & 0xfffu) == X00TD_SPMI_PON_PPID) {
+-							pon_apid = (uint16_t)i;
+-							break;
+-						}
+-					}
+-				}
+-				if (pon_apid < 512u) {
+-					x00td_pon_obs = ml_io_map_unmappable(
+-					    X00TD_SPMI_OBS_PA + 0x8000ULL * pon_apid,
+-					    0x1000, VM_WIMG_IO);
+-				}
+-			}
+-		}
++	if (spmi_on && x00td_spmi_init() == 0) {
++		x00td_rtc_sync();
+ 	}
+-	printf("X00TD KEYS: spmi=%u arb=0x%x apids=%u map0=0x%08x pon-apid=%u vol44=%d vol43=%d\n",
+-	    spmi_on, arb_ver, apids, map0, pon_apid,
++	printf("X00TD KEYS: spmi=%u arb=0x%x feat=0x%x map0=0x%08x pon-apid=%u vol44=%d vol43=%d\n",
++	    spmi_on, x00td_arb_ver, x00td_arb_feat, x00td_map0,
++	    x00td_lane_apid[X00TD_LANE_PON],
+ 	    pin_read(&x00td_vol_up), pin_read(&x00td_vol_down));
+ 	if (kernel_thread_start(x00td_keys_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -19,6 +19,11 @@
+ extern "C" int sweet_i2c1_init(void);
+ extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
+ extern "C" int sweet_i2c1_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++/* bsd/dev/santoni_touch.c: shared SPMI v3 read-only observer engine */
++extern "C" int x00td_spmi_init(void);
++extern "C" int x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
++#endif
+ 
+ class SweetBattery : public IOPMPowerSource {
+ 	OSDeclareDefaultStructors(SweetBattery);
+@@ -38,6 +43,9 @@
+ 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
+ 	void poll(void);
+ 	bool pollTopaz(void);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	bool pollX00TD(void);
++#endif
+ 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
+ 	static bool readWord(unsigned address, uint16_t *value);
+@@ -106,11 +114,16 @@
+ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (5020u * percent + 50u) / 100u;
++	/* Use consistent mAh units (X00TD BMS=4884, Sweet/Topaz=5020). powerd computes C*100/M. */
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	const unsigned maxCap = 4884u;
++#else
++	const unsigned maxCap = 5020u;
++#endif
++	const unsigned capacity = (maxCap * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(5020);
++	setMaxCapacity(maxCap);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -124,8 +137,8 @@
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", 5020);
+-	putNumber("DesignCapacity", 5020);
++	putNumber("AppleRawMaxCapacity", maxCap);
++	putNumber("DesignCapacity", maxCap);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+ 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+ 	putNumber("Temperature", 2500);
+@@ -142,7 +155,7 @@
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, maxCap, mv, (UInt32)ma, 0,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -257,9 +270,106 @@
+ 	return true;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++/*
++ * X00TD (SDM636): PM660 qpnp-fg-gen3 + smb2 over SPMI v3 (0x0800f000).
++ * Read-only observer reads:
++ *   0x4009  FG_BATT_SOC monotonic SOC (0..255 -> 0..100%; TWRP raw=106 -> 42%)
++ *   0x41a0  FG_BATT_INFO VBATT_LSB/MSB (raw * 122070 / 1e6 -> mV)
++ *   0x41a2  FG_BATT_INFO IBATT_LSB/MSB (signed raw * 488281 / 1e6 -> mA; neg=chg)
++ *   0x1310  SMB2 USBIN_INT_RT_STS (bit 4 = USB plugin)
++ *   0x1006  SMB2 BATTERY_CHARGER_STATUS_1_REG (bits 2:0: 1..4 charging, 5 full)
++ */
++static bool
++x00tdReadStableByte(unsigned addr, uint8_t *out)
++{
++	uint8_t prev = 0;
++	for (unsigned a = 0; a < 4; a++) {
++		uint8_t cur = 0;
++		if (x00td_spmi_read(0, addr, &cur) != 0) {
++			return false;
++		}
++		if (a > 0 && cur == prev) {
++			*out = cur;
++			return true;
++		}
++		prev = cur;
++	}
++	return false;
++}
++
++static bool
++x00tdReadStableWord(unsigned addr, uint16_t *out)
++{
++	uint16_t prev = 0;
++	for (unsigned a = 0; a < 4; a++) {
++		uint8_t lo = 0, hi = 0;
++		if (x00td_spmi_read(0, addr, &lo) != 0 ||
++		    x00td_spmi_read(0, addr + 1u, &hi) != 0) {
++			return false;
++		}
++		uint16_t cur = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
++		if (a > 0 && cur == prev) {
++			*out = cur;
++			return true;
++		}
++		prev = cur;
++	}
++	return false;
++}
++
++bool
++SweetBattery::pollX00TD(void)
++{
++	uint8_t socRaw = 0, usb = 0, chg = 0;
++	uint16_t vbattRaw = 0, ibattRaw = 0;
++	if (!x00tdReadStableByte(0x4009u, &socRaw) ||
++	    !x00tdReadStableWord(0x41a0u, &vbattRaw)) {
++		return false;
++	}
++	unsigned mv = (unsigned)(((uint64_t)vbattRaw * 122070u) / 1000000u);
++	if (mv < 2800u || mv > 4600u) {
++		return false;
++	}
++	unsigned percent = ((unsigned)socRaw * 100u + 127u) / 255u;
++	if (percent > 100u) {
++		percent = 100u;
++	}
++	int ma = 0;
++	bool curOk = x00tdReadStableWord(0x41a2u, &ibattRaw);
++	if (curOk) {
++		int signedRaw = (ibattRaw & 0x8000u) ? (int)ibattRaw - 65536 : (int)ibattRaw;
++		/* qpnp-fg-gen3: negative=charging; IOPMPowerSource: positive=charging. */
++		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
++	}
++	bool usbOk = x00td_spmi_read(0, 0x1310u, &usb) == 0;
++	bool chgOk = x00td_spmi_read(0, 0x1006u, &chg) == 0;
++	bool external = usbOk ? ((usb & 0x10u) != 0) : (curOk && ma > 0);
++	unsigned st = chg & 7u;
++	bool charging = chgOk ? (external && st >= 1u && st <= 4u) : (external && curOk && ma > 0);
++	bool full = chgOk && external && st == 5u;
++	publish(full ? 100u : percent, mv, ma, external, external, charging, full, true, curOk);
++	static unsigned logs;
++	if ((logs++ % 18u) == 0u) {
++		IOLog("SWEET BATTERY: x00td %u%% (raw=%u) %umV %dmA ext=%d chg=%d full=%d r1006=%#x/%d r1310=%#x/%d\n",
++		    percent, socRaw, mv, ma, external, charging, full, chg, chgOk, usb, usbOk);
++	}
++	return true;
++}
++#endif
++
+ void
+ SweetBattery::poll(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (fReal && pollX00TD()) {
++		return;
++	}
++	if (fReal) {
++		publish(100, 4200, 0, true, true, false, true, false, false);
++		return;
++	}
++#endif
+ 	if (fReal && pollTopaz()) {
+ 		return;
+ 	}
+@@ -334,7 +444,11 @@
+ 	(void)sweet_cpufreq_max();
+ 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
+ 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	fReal = real == 1 && x00td_spmi_init() == 0;
++#else
+ 	fReal = real == 1 && sweet_i2c1_init() == 0;
++#endif
+ 	/* Publish a complete source BEFORE registerService wakes powerd. */
+ 	poll();
+ 	if (fReal) {

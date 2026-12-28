@@ -1425,6 +1425,19 @@ python3 tools/check_patch.py "$P216" -q \
 	--added-contains 'bsd/dev/santoni_touch.c:0x40000, VM_WIMG_IO'
 echo "ok   0216 maps TLMM SOUTH 0x40000 covering GPIO43 (0x2b000) and GPIO44 (0x2c000)"
 
+echo "== X00TD-SPMI3: shared SPMI v3 engine for power, FG gen3 battery, and RTC (0217) =="
+P217="xnu/patches/0217-x00td-spmi-v3-power-battery-rtc.patch"
+python3 tools/check_patch.py "$P217" -q \
+	--added-contains 'bsd/dev/santoni_touch.c:int x00td_spmi_init(void)' \
+	--added-contains 'bsd/dev/santoni_touch.c:int x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out)' \
+	--added-contains 'bsd/dev/santoni_touch.c:for (uint32_t i = 0; i < 512u; i++)' \
+	--added-contains 'bsd/dev/santoni_touch.c:clock_set_calendar_microtime((clock_sec_t)epoch, 0);' \
+	--added-contains 'iokit/Kernel/arm/SweetBattery.cpp:SweetBattery::pollX00TD(void)' \
+	--added-contains 'iokit/Kernel/arm/SweetBattery.cpp:x00tdReadStableByte(0x4009u, &socRaw)' \
+	--added-contains 'iokit/Kernel/arm/SweetBattery.cpp:x00tdReadStableWord(0x41a0u, &vbattRaw)' \
+	--added-contains 'iokit/Kernel/arm/SweetBattery.cpp:const unsigned maxCap = 4884u;'
+echo "ok   0217 scans all 512 SPMI v3 APIDs for PON, FG gen3 battery, SMB2, and RTC"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

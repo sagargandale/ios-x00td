@@ -4805,6 +4805,19 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - **ACTUAL ROOT CAUSE (found in `santoni_touch.c:1774`)**: `south` was mapped with size **`0x10000`** (`GPIO 0..15`), so `pin_setup(&x00td_vol_up, south, 44)` (`0x2c000`) and `pin_setup(&x00td_vol_down, south, 43)` (`0x2b000`) both read **past the end of the mapped `south` page** — that also explains `boot28`'s panic before SPMI was even touched!
 - **Implemented (`0216`, pending CI & device test)**:
   - `xnu/patches/0216-x00td-map-south-gpio43-44.patch` (mirrored to `drivers/touch/santoni_touch.c`): expand `X00TD` TLMM `SOUTH` mapping from `0x10000` to **`0x40000`** (X00TD DT `south` tile size is `0x300000`), covering both `GPIO 43` (`0x2b000`) and `GPIO 44` (`0x2c000`).
+  - **Hardware test (2026-12-28, CI `52281342399` `success` on `macos-15-intel`, `d74e715`)**:
+    - `shim-boot-0216-keys.img` (`sweetkeys=1 sweetkeys_spmi=1`): **BOOTED CLEANLY — BOTH Volume Up (`GPIO 44`) AND Volume Down (`GPIO 43`) work on hardware!** (Confirmed no early panic; `0x10000` TLMM `SOUTH` mapping was the real root cause of `0215` and `boot28`.)
+    - `Power` (`KPDPWR_N`) did not trigger yet. Pulled `SANTONILOG1` ring via TWRP (`dumps/xnu_boot36_keys_full.txt`):
+      `X00TD KEYS: spmi=1 arb=0x30000000 apids=3 map0=0x00020800 pon-apid=65535 vol44=1 vol43=1`
+      and `key=1 (vol_up)` / `key=2 (vol_down)` transitions confirmed live.
+    - **Root cause of `pon-apid=65535`**: `core+0x4` returned `3` (not `512`) on SPMI v3 (`0x30000000`), so `0215` clamped the loop to `3` slots and stopped right after `map0=0x00020800` (`PM660L` SID2 PON@0x800). Also confirmed live TWRP readings: `rtc0/since_epoch = 1797092`, `date -u = 1798458454` (diff `1796661362`), `bms capacity=42% raw=106`, `voltage_now=3810 mV`, `charge_full_design=4884000 uAh`.
+- **Implemented (`0217`, pending CI & device test)**:
+  - `xnu/patches/0217-x00td-spmi-v3-power-battery-rtc.patch` (mirrored to `drivers/touch/santoni_touch.c` and `drivers/power/SweetBattery.cpp`):
+    - Shared read-only SPMI v3 observer engine (`x00td_spmi_init`/`x00td_spmi_read`) scanning all `512` `PMIC_ARB_REG_CHNL` slots inside `core+0x800..0xffc` (4 KiB block), guarded by an atomic spinlock, allowlisting only `PON (0x008)`, `SMB2 (0x010, 0x013)`, `FG_BATT_SOC (0x040)`, `FG_BATT_INFO (0x041)`, and `RTC_RW (0x060)`.
+    - **Power button (`key=0`)**: reads `0x0810` bit 0 via the shared engine.
+    - **Real Battery (`SweetBattery::pollX00TD`)**: reads `0x4009` (`MSOC`, `0..255 -> 0..100%`), `0x41a0` (`VBATT`, `* 122070 / 1e6 mV`), `0x41a2` (`IBATT`, signed `* 488281 / 1e6 mA`), `0x1310`/`0x1006` (`SMB2` USB/charging), `maxCap = 4884 mAh`.
+    - **Persistent RTC (`x00td_rtc_sync`)**: reads `0x6048..0x604b` twice until stable and calls `clock_set_calendar_microtime(raw + sweetrtc_off, 0)` (default `sweetrtc_off=1796661362`; `sweetrtc=0` disables).
+- **Wallpaper note (iOS 16)**: `exec PosterBoard` runs in `boot27`/`boot36`, but iOS 16 `PosterBoard` relies on Metal/GPU rendering (`HakiOS redwood` only works with Adreno/Mesa/Metal); CPU-only `X00TD` has only a dummy `IOAcceleratorES`.
 - **Next / Unfinished**:
-  - Build/test `0216` with `sweetkeys=1 sweetkeys_spmi=1` (and `sweetkeys_spmi=0` fallback).
+  - Build/test `0217` with `sweetkeys=1 sweetkeys_spmi=1 sweetbattery=1 sweetrtc=1`.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.

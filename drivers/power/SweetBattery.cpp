@@ -19,6 +19,11 @@ extern "C" int sweet_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 extern "C" int sweet_i2c1_init(void);
 extern "C" int sweet_cpufreq_max(void);    /* bsd/dev/sweet_cpufreq.c */
 extern "C" int sweet_i2c1_read(uint8_t addr, uint8_t reg, uint8_t *buf, unsigned len);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+/* bsd/dev/santoni_touch.c: shared SPMI v3 read-only observer engine */
+extern "C" int x00td_spmi_init(void);
+extern "C" int x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
+#endif
 
 class SweetBattery : public IOPMPowerSource {
 	OSDeclareDefaultStructors(SweetBattery);
@@ -38,6 +43,9 @@ private:
 	    bool capable, bool charging, bool full, bool measured, bool currentValid);
 	void poll(void);
 	bool pollTopaz(void);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	bool pollX00TD(void);
+#endif
 	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
 	static IOReturn stopPolling(OSObject *owner, void *, void *, void *, void *);
 	static bool readWord(unsigned address, uint16_t *value);
@@ -106,11 +114,16 @@ void
 SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
     bool capable, bool charging, bool full, bool measured, bool currentValid)
 {
-	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
-	const unsigned capacity = (5020u * percent + 50u) / 100u;
+	/* Use consistent mAh units (X00TD BMS=4884, Sweet/Topaz=5020). powerd computes C*100/M. */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	const unsigned maxCap = 4884u;
+#else
+	const unsigned maxCap = 5020u;
+#endif
+	const unsigned capacity = (maxCap * percent + 50u) / 100u;
 	setBatteryInstalled(true);
 	setCurrentCapacity(capacity);
-	setMaxCapacity(5020);
+	setMaxCapacity(maxCap);
 	setExternalConnected(external);
 	setExternalChargeCapable(capable);
 	setIsCharging(charging);
@@ -124,8 +137,8 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 	putBool("FullyCharged", full);
 	putBool("AppleRawExternalConnected", external);
 	putNumber("AppleRawCurrentCapacity", capacity);
-	putNumber("AppleRawMaxCapacity", 5020);
-	putNumber("DesignCapacity", 5020);
+	putNumber("AppleRawMaxCapacity", maxCap);
+	putNumber("DesignCapacity", maxCap);
 	putNumber("InstantAmperage", (UInt32)ma);
 	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
 	putNumber("Temperature", 2500);
@@ -142,7 +155,7 @@ SweetBattery::publish(unsigned percent, unsigned mv, int ma, bool external,
 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
 		    kIOBatteryFlagsKey};
-		UInt32 values[] = {capacity, 5020, mv, (UInt32)ma, 0,
+		UInt32 values[] = {capacity, maxCap, mv, (UInt32)ma, 0,
 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
 		    (charging ? kIOBatteryCharge : 0))};
 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
@@ -257,9 +270,106 @@ SweetBattery::pollTopaz(void)
 	return true;
 }
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+/*
+ * X00TD (SDM636): PM660 qpnp-fg-gen3 + smb2 over SPMI v3 (0x0800f000).
+ * Read-only observer reads:
+ *   0x4009  FG_BATT_SOC monotonic SOC (0..255 -> 0..100%; TWRP raw=106 -> 42%)
+ *   0x41a0  FG_BATT_INFO VBATT_LSB/MSB (raw * 122070 / 1e6 -> mV)
+ *   0x41a2  FG_BATT_INFO IBATT_LSB/MSB (signed raw * 488281 / 1e6 -> mA; neg=chg)
+ *   0x1310  SMB2 USBIN_INT_RT_STS (bit 4 = USB plugin)
+ *   0x1006  SMB2 BATTERY_CHARGER_STATUS_1_REG (bits 2:0: 1..4 charging, 5 full)
+ */
+static bool
+x00tdReadStableByte(unsigned addr, uint8_t *out)
+{
+	uint8_t prev = 0;
+	for (unsigned a = 0; a < 4; a++) {
+		uint8_t cur = 0;
+		if (x00td_spmi_read(0, addr, &cur) != 0) {
+			return false;
+		}
+		if (a > 0 && cur == prev) {
+			*out = cur;
+			return true;
+		}
+		prev = cur;
+	}
+	return false;
+}
+
+static bool
+x00tdReadStableWord(unsigned addr, uint16_t *out)
+{
+	uint16_t prev = 0;
+	for (unsigned a = 0; a < 4; a++) {
+		uint8_t lo = 0, hi = 0;
+		if (x00td_spmi_read(0, addr, &lo) != 0 ||
+		    x00td_spmi_read(0, addr + 1u, &hi) != 0) {
+			return false;
+		}
+		uint16_t cur = (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+		if (a > 0 && cur == prev) {
+			*out = cur;
+			return true;
+		}
+		prev = cur;
+	}
+	return false;
+}
+
+bool
+SweetBattery::pollX00TD(void)
+{
+	uint8_t socRaw = 0, usb = 0, chg = 0;
+	uint16_t vbattRaw = 0, ibattRaw = 0;
+	if (!x00tdReadStableByte(0x4009u, &socRaw) ||
+	    !x00tdReadStableWord(0x41a0u, &vbattRaw)) {
+		return false;
+	}
+	unsigned mv = (unsigned)(((uint64_t)vbattRaw * 122070u) / 1000000u);
+	if (mv < 2800u || mv > 4600u) {
+		return false;
+	}
+	unsigned percent = ((unsigned)socRaw * 100u + 127u) / 255u;
+	if (percent > 100u) {
+		percent = 100u;
+	}
+	int ma = 0;
+	bool curOk = x00tdReadStableWord(0x41a2u, &ibattRaw);
+	if (curOk) {
+		int signedRaw = (ibattRaw & 0x8000u) ? (int)ibattRaw - 65536 : (int)ibattRaw;
+		/* qpnp-fg-gen3: negative=charging; IOPMPowerSource: positive=charging. */
+		ma = (int)(-((int64_t)signedRaw * 488281) / 1000000);
+	}
+	bool usbOk = x00td_spmi_read(0, 0x1310u, &usb) == 0;
+	bool chgOk = x00td_spmi_read(0, 0x1006u, &chg) == 0;
+	bool external = usbOk ? ((usb & 0x10u) != 0) : (curOk && ma > 0);
+	unsigned st = chg & 7u;
+	bool charging = chgOk ? (external && st >= 1u && st <= 4u) : (external && curOk && ma > 0);
+	bool full = chgOk && external && st == 5u;
+	publish(full ? 100u : percent, mv, ma, external, external, charging, full, true, curOk);
+	static unsigned logs;
+	if ((logs++ % 18u) == 0u) {
+		IOLog("SWEET BATTERY: x00td %u%% (raw=%u) %umV %dmA ext=%d chg=%d full=%d r1006=%#x/%d r1310=%#x/%d\n",
+		    percent, socRaw, mv, ma, external, charging, full, chg, chgOk, usb, usbOk);
+	}
+	return true;
+}
+#endif
+
 void
 SweetBattery::poll(void)
 {
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	if (fReal && pollX00TD()) {
+		return;
+	}
+	if (fReal) {
+		publish(100, 4200, 0, true, true, false, true, false, false);
+		return;
+	}
+#endif
 	if (fReal && pollTopaz()) {
 		return;
 	}
@@ -334,7 +444,11 @@ SweetBattery::start(IOService *provider)
 	(void)sweet_cpufreq_max();
 	int real = 1;   /* topaz: real gauge by default; sweetbattery=0 for the static fallback */
 	(void)PE_parse_boot_argn("sweetbattery", &real, sizeof(real));
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	fReal = real == 1 && x00td_spmi_init() == 0;
+#else
 	fReal = real == 1 && sweet_i2c1_init() == 0;
+#endif
 	/* Publish a complete source BEFORE registerService wakes powerd. */
 	poll();
 	if (fReal) {

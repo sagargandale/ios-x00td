@@ -96,7 +96,15 @@ extern void sweet_hid_key(int key, int down);
 #define X00TD_SPMI_CORE_PA	0x0800f000ULL
 #define X00TD_SPMI_OBS_PA	0x09400000ULL
 #define X00TD_SPMI_PON_PPID	0x008u
+#define X00TD_SPMI_SMB_CHGR	0x010u
+#define X00TD_SPMI_SMB_USB	0x013u
+#define X00TD_SPMI_FG_SOC	0x040u
+#define X00TD_SPMI_FG_INFO	0x041u
+#define X00TD_SPMI_RTC_RW	0x060u
 #define X00TD_SPMI_PON_RT	0x0810u
+#define X00TD_SPMI_RTC_READ	0x6048u
+/* Exact offset captured 2026-12-28 in TWRP: date -u 1798458454 - rtc0 1797092 */
+#define X00TD_RTC_DEFAULT_OFF	1796661362u
 #else
 #define WHYRED_SDA		2
 #define WHYRED_SCL		3
@@ -1070,12 +1078,42 @@ dsx_diag(void)
 static struct touch_pin touch_irq;
 static int touch_irq_ready;
 #if defined(ARM64_BOARD_CONFIG_X00TD)
+enum {
+	X00TD_LANE_PON = 0,
+	X00TD_LANE_SMB_CHGR,
+	X00TD_LANE_SMB_USB,
+	X00TD_LANE_FG_SOC,
+	X00TD_LANE_FG_INFO,
+	X00TD_LANE_RTC_RW,
+	X00TD_LANE_COUNT
+};
+
+static const uint16_t x00td_lane_ppid[X00TD_LANE_COUNT] = {
+	X00TD_SPMI_PON_PPID,
+	X00TD_SPMI_SMB_CHGR,
+	X00TD_SPMI_SMB_USB,
+	X00TD_SPMI_FG_SOC,
+	X00TD_SPMI_FG_INFO,
+	X00TD_SPMI_RTC_RW,
+};
+
 static struct touch_pin x00td_vol_up;
 static struct touch_pin x00td_vol_down;
 static int x00td_vol_ready;
-static vm_offset_t x00td_pon_obs;
+static volatile uint32_t x00td_spmi_lock;
+static int x00td_spmi_tried, x00td_spmi_ok;
+static uint32_t x00td_arb_ver, x00td_arb_feat, x00td_map0;
+static uint16_t x00td_lane_apid[X00TD_LANE_COUNT] = {
+	0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu, 0xffffu
+};
+static vm_offset_t x00td_lane_obs[X00TD_LANE_COUNT];
+static uint8_t x00td_lane_poison[X00TD_LANE_COUNT];
 static int x00td_keys_sleep_chan;
 static int x00td_keys_started;
+static int x00td_rtc_synced;
+
+int x00td_spmi_init(void);
+int x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out);
 
 static uint32_t
 x00td_mmio_rd(vm_offset_t addr)
@@ -1083,6 +1121,197 @@ x00td_mmio_rd(vm_offset_t addr)
 	uint32_t v = *(volatile uint32_t *)addr;
 	__asm__ volatile("dmb oshld" ::: "memory");
 	return v;
+}
+
+static inline void
+x00td_spmi_acquire(void)
+{
+	while (__sync_lock_test_and_set(&x00td_spmi_lock, 1u) != 0u) {
+		__asm__ volatile("yield" ::: "memory");
+	}
+}
+
+static inline void
+x00td_spmi_release(void)
+{
+	__sync_lock_release(&x00td_spmi_lock);
+}
+
+static int
+x00td_ppid_to_lane(unsigned ppid)
+{
+	for (int l = 0; l < X00TD_LANE_COUNT; l++) {
+		if (x00td_lane_ppid[l] == ppid) {
+			return l;
+		}
+	}
+	return -1;
+}
+
+/*
+ * Shared read-only SPMI PMIC arbiter v3 (0x30000000) observer engine.
+ * On boot36, core+0x4 returned 3 (NOT 512), so clamping the scan to core+0x4
+ * missed SID0 PON (0x008). Scanning all 512 PMIC_ARB_REG_CHNL slots inside
+ * core+0x800..0xffc (exact 4 KiB core block in X00TD DT) finds PON, FG gen3,
+ * SMB2, and RTC in one pass. Only EXT_READL commands are ever issued.
+ */
+int
+x00td_spmi_init(void)
+{
+	vm_offset_t core;
+	uint32_t on = 1;
+
+	(void)PE_parse_boot_argn("sweetkeys_spmi", &on, sizeof(on));
+	if (!on) {
+		return -1;
+	}
+	x00td_spmi_acquire();
+	if (x00td_spmi_tried) {
+		int ok = x00td_spmi_ok;
+		x00td_spmi_release();
+		return ok ? 0 : -1;
+	}
+	x00td_spmi_tried = 1;
+	core = ml_io_map_unmappable(X00TD_SPMI_CORE_PA, 0x1000, VM_WIMG_IO);
+	if (core == 0) {
+		x00td_spmi_release();
+		printf("X00TD SPMI: core map failed\n");
+		return -1;
+	}
+	x00td_arb_ver = x00td_mmio_rd(core + 0x0u);
+	x00td_arb_feat = x00td_mmio_rd(core + 0x4u);
+	if (x00td_arb_ver < 0x20000000u || x00td_arb_ver >= 0x40000000u) {
+		x00td_spmi_release();
+		printf("X00TD SPMI: unsupported arb=0x%x feat=0x%x\n",
+		    x00td_arb_ver, x00td_arb_feat);
+		return -1;
+	}
+	for (uint32_t i = 0; i < 512u; i++) {
+		uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
+		if (m == 0) {
+			continue;
+		}
+		if (x00td_map0 == 0) {
+			x00td_map0 = m;
+		}
+		unsigned ppid = (m >> 8) & 0xfffu;
+		int lane = x00td_ppid_to_lane(ppid);
+		if (lane >= 0 && x00td_lane_apid[lane] == 0xffffu) {
+			x00td_lane_apid[lane] = (uint16_t)i;
+		}
+	}
+	for (int l = 0; l < X00TD_LANE_COUNT; l++) {
+		if (x00td_lane_apid[l] < 512u) {
+			x00td_lane_obs[l] = ml_io_map_unmappable(
+			    X00TD_SPMI_OBS_PA + 0x8000ULL * x00td_lane_apid[l],
+			    0x1000, VM_WIMG_IO);
+		}
+	}
+	x00td_spmi_ok = 1;
+	x00td_spmi_release();
+	printf("X00TD SPMI: v3 arb=0x%x feat=0x%x map0=0x%08x apids pon=%u smb=%u/%u fg=%u/%u rtc=%u\n",
+	    x00td_arb_ver, x00td_arb_feat, x00td_map0,
+	    x00td_lane_apid[X00TD_LANE_PON],
+	    x00td_lane_apid[X00TD_LANE_SMB_CHGR],
+		x00td_lane_apid[X00TD_LANE_SMB_USB],
+	    x00td_lane_apid[X00TD_LANE_FG_SOC],
+	    x00td_lane_apid[X00TD_LANE_FG_INFO],
+	    x00td_lane_apid[X00TD_LANE_RTC_RW]);
+	return 0;
+}
+
+int
+x00td_spmi_read(unsigned sid, unsigned addr, uint8_t *out)
+{
+	int lane;
+	vm_offset_t obs;
+	uint64_t span, end;
+	uint32_t cmd;
+
+	if (!out || sid != 0 || addr > 0xffffu) {
+		return -1;
+	}
+	lane = x00td_ppid_to_lane((sid << 8) | (addr >> 8));
+	if (lane < 0) {
+		return -1;
+	}
+	if (!x00td_spmi_tried && x00td_spmi_init() != 0) {
+		return -1;
+	}
+	x00td_spmi_acquire();
+	obs = x00td_lane_obs[lane];
+	if (!x00td_spmi_ok || obs == 0 || x00td_lane_poison[lane]) {
+		x00td_spmi_release();
+		return -1;
+	}
+	cmd = (1u << 27) | ((addr & 0xffu) << 4);
+	__asm__ volatile("dmb oshst" ::: "memory");
+	*(volatile uint32_t *)obs = cmd;
+	__asm__ volatile("dsb osh" ::: "memory");
+	nanoseconds_to_absolutetime(1000000ULL, &span);
+	end = mach_absolute_time() + span;
+	while (mach_absolute_time() < end) {
+		uint32_t st = x00td_mmio_rd(obs + 0x08u);
+		if (st & 1u) {
+			if (st & 0x0eu) {
+				x00td_spmi_release();
+				return -1;
+			}
+			*out = (uint8_t)x00td_mmio_rd(obs + 0x18u);
+			x00td_spmi_release();
+			return 0;
+		}
+		__asm__ volatile("yield" ::: "memory");
+	}
+	x00td_lane_poison[lane] = 1;
+	x00td_spmi_release();
+	printf("X00TD SPMI: timeout sid=%u addr=0x%04x lane=%d disabled\n",
+	    sid, addr, lane);
+	return -1;
+}
+
+static void
+x00td_rtc_sync(void)
+{
+	uint32_t en = 1, off = X00TD_RTC_DEFAULT_OFF;
+	uint32_t prev = 0, cur = 0;
+	int ok = 0;
+
+	if (x00td_rtc_synced) {
+		return;
+	}
+	x00td_rtc_synced = 1;
+	(void)PE_parse_boot_argn("sweetrtc", &en, sizeof(en));
+	if (!en) {
+		printf("X00TD RTC: disabled (sweetrtc=0)\n");
+		return;
+	}
+	(void)PE_parse_boot_argn("sweetrtc_off", &off, sizeof(off));
+	for (int attempt = 0; attempt < 4; attempt++) {
+		uint8_t b[4];
+		if (x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 0, &b[0]) ||
+		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 1, &b[1]) ||
+		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 2, &b[2]) ||
+		    x00td_spmi_read(0, X00TD_SPMI_RTC_READ + 3, &b[3])) {
+			printf("X00TD RTC: SPMI read failed\n");
+			return;
+		}
+		cur = (uint32_t)b[0] | ((uint32_t)b[1] << 8) |
+		    ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+		if (attempt > 0 && cur == prev) {
+			ok = 1;
+			break;
+		}
+		prev = cur;
+	}
+	if (!ok) {
+		printf("X00TD RTC: unstable read (last=%u)\n", cur);
+		return;
+	}
+	uint64_t epoch = (uint64_t)cur + (uint64_t)off;
+	clock_set_calendar_microtime((clock_sec_t)epoch, 0);
+	printf("X00TD RTC: raw=%u off=%u -> epoch=%llu\n",
+	    cur, off, (unsigned long long)epoch);
 }
 
 static void
@@ -1098,29 +1327,7 @@ x00td_keys_wait(unsigned ms)
 static int
 x00td_pon_read(uint8_t *out)
 {
-	uint64_t span, end;
-	uint32_t cmd = (1u << 27) | ((X00TD_SPMI_PON_RT & 0xffu) << 4);
-
-	if (!x00td_pon_obs) {
-		return EIO;
-	}
-	__asm__ volatile("dmb oshst" ::: "memory");
-	*(volatile uint32_t *)x00td_pon_obs = cmd;
-	__asm__ volatile("dsb osh" ::: "memory");
-	nanoseconds_to_absolutetime(1000000ULL, &span);
-	end = mach_absolute_time() + span;
-	while (mach_absolute_time() < end) {
-		uint32_t st = x00td_mmio_rd(x00td_pon_obs + 0x08u);
-		if (st & 1u) {
-			if (st & 0x0eu) {
-				return EIO;
-			}
-			*out = (uint8_t)x00td_mmio_rd(x00td_pon_obs + 0x18u);
-			return 0;
-		}
-		__asm__ volatile("yield" ::: "memory");
-	}
-	return ETIMEDOUT;
+	return x00td_spmi_read(0, X00TD_SPMI_PON_RT, out) == 0 ? 0 : EIO;
 }
 
 static void
@@ -1153,9 +1360,9 @@ x00td_keys_thread(__unused void *arg, __unused wait_result_t wr)
 	unsigned pon_errs = 0;
 
 	printf("X00TD KEYS: polling thread started (pon=%d vol_up=%d vol_down=%d)\n",
-	    x00td_pon_obs != 0, x00td_vol_ready, x00td_vol_ready);
+	    x00td_lane_obs[X00TD_LANE_PON] != 0, x00td_vol_ready, x00td_vol_ready);
 	for (;;) {
-		if (x00td_pon_obs) {
+		if (x00td_lane_obs[X00TD_LANE_PON] != 0) {
 			uint8_t pon = 0;
 			if (x00td_pon_read(&pon) == 0) {
 				int now = (pon & 1u) ? 1 : 0;
@@ -1183,9 +1390,6 @@ static void
 x00td_keys_init(vm_offset_t south)
 {
 	uint32_t on = 1, spmi_on = 1;
-	vm_offset_t core;
-	uint32_t arb_ver = 0, apids = 0, map0 = 0;
-	uint16_t pon_apid = 0xffffu;
 	thread_t thread;
 
 	if (x00td_keys_started) {
@@ -1201,48 +1405,12 @@ x00td_keys_init(vm_offset_t south)
 	pin_setup(&x00td_vol_up, south, X00TD_GPIO_VOL_UP);
 	pin_setup(&x00td_vol_down, south, X00TD_GPIO_VOL_DOWN);
 	x00td_vol_ready = 1;
-	if (spmi_on) {
-		/*
-		 * PMIC arbiter v2/v3 (X00TD is v3, 0x30000000): the PPID->APID
-		 * map table PMIC_ARB_REG_CHNL(i) lives at core + 0x800 + 4*i
-		 * (0x0800f800..0x0800fffc), NOT cnfg + 0x800 (0x0800a800).
-		 * Reading cnfg + 0x800 triggered SError on boot28.
-		 */
-		core = ml_io_map_unmappable(X00TD_SPMI_CORE_PA, 0x1000, VM_WIMG_IO);
-		if (core) {
-			arb_ver = x00td_mmio_rd(core + 0x0u);
-			apids = x00td_mmio_rd(core + 0x4u) & 0x7ffu;
-			uint32_t max_i = (apids > 0 && apids <= 512u) ? apids : 512u;
-			if (arb_ver >= 0x20000000u && arb_ver < 0x40000000u) {
-				for (uint32_t i = 0; i < max_i; i++) {
-					uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
-					if (!map0 && m != 0) {
-						map0 = m;
-					}
-					if (m != 0 && ((m >> 8) & 0xfffu) == X00TD_SPMI_PON_PPID) {
-						pon_apid = (uint16_t)i;
-						break;
-					}
-				}
-				if (pon_apid == 0xffffu) {
-					for (uint32_t i = 0; i < max_i; i++) {
-						uint32_t m = x00td_mmio_rd(core + 0x800u + 4u * i);
-						if (m != 0 && (m & 0xfffu) == X00TD_SPMI_PON_PPID) {
-							pon_apid = (uint16_t)i;
-							break;
-						}
-					}
-				}
-				if (pon_apid < 512u) {
-					x00td_pon_obs = ml_io_map_unmappable(
-					    X00TD_SPMI_OBS_PA + 0x8000ULL * pon_apid,
-					    0x1000, VM_WIMG_IO);
-				}
-			}
-		}
+	if (spmi_on && x00td_spmi_init() == 0) {
+		x00td_rtc_sync();
 	}
-	printf("X00TD KEYS: spmi=%u arb=0x%x apids=%u map0=0x%08x pon-apid=%u vol44=%d vol43=%d\n",
-	    spmi_on, arb_ver, apids, map0, pon_apid,
+	printf("X00TD KEYS: spmi=%u arb=0x%x feat=0x%x map0=0x%08x pon-apid=%u vol44=%d vol43=%d\n",
+	    spmi_on, x00td_arb_ver, x00td_arb_feat, x00td_map0,
+	    x00td_lane_apid[X00TD_LANE_PON],
 	    pin_read(&x00td_vol_up), pin_read(&x00td_vol_down));
 	if (kernel_thread_start(x00td_keys_thread, NULL, &thread) == KERN_SUCCESS) {
 		thread_deallocate(thread);
