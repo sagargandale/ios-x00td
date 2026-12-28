@@ -4775,6 +4775,11 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
   - Built `D:\x00td-ios16716\ios16-root-vp1125.simg` (separate copy, original `ios16-root.simg` untouched) with `UIStatusBarVisualProviderClassName = "_UIStatusBarVisualProvider_Split1125"` written to both `/private/var/mobile/Library/Preferences/com.apple.UIKit.plist` (`122 B`) and `.GlobalPreferences.plist` (`169 B`, `501:501`, `0644`); `fsck.hfsplus -f -n` passed.
   - Flashed `ios16-root-vp1125.simg` to `userdata` (`24/24` chunks, `401.116s`) and `images/local-0211/shim-boot-0211-18_9-adt2250.img` (`5988 KB`, `0.227s`) to `boot`.
   - **Result (observed by user)**: Boots directly to iOS 16 Lock Screen with **no stretch, no black bars, and no `rdar://45025538` error**. Already permanently flashed on `boot` + `userdata`.
+- **Storage expansion & quick speedup (verified on hardware 2026-12-28)**:
+  - `tools/sweet-root-tweaks.py` (`8aa1db7`): Added `--x00td-statusbar` to write `UIStatusBarVisualProviderClassName = _UIStatusBarVisualProvider_Split1125` into `com.apple.UIKit.plist` and `.GlobalPreferences.plist` (and `os.makedirs` in `merge_pref`).
+  - Flashed `images/local-0211/shim-boot-0211-18_9-fast.img` (`sweetlog=0 sweetfb_hz=30`, `5988 KB`, `0.223s`) to `boot`.
+  - Built `/root/ios16-root-23g-vp1125.simg` (`12,145,436,624 B`, `23000M` = `24.12 GB` decimal / `22.46 GiB`, safely below `userdata`'s `24,222,088,704 B`), passed `fsck.hfsplus -f -n` (`23G` total, `12G` used, `11G` free), and flashed to `userdata` (`24/24` chunks, `576.664s`).
+  - **Result (observed by user)**: Boots cleanly and Settings → General → About shows **`11 GB` free space** (up from ~4 GB on the `16G` image). Deleted superseded `D:\x00td-ios16716\ios16-root.simg` and `D:\x00td-lineage` to free `D:\`.
 - **Next / Unfinished**:
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
   - Enable `Volume Up` (`GPIO 44` SOUTH, safe TLMM read) and isolate/fix Power (`KPDPWR_N`) SPMI v3 access safely without SError.
