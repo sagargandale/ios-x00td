@@ -116,34 +116,31 @@ jobs:
 
       - name: Deps
         run: |
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 HOMEBREW_NO_BOOTSNAP=1
-          NEED=""
-          for pkg in jq bash cmake ninja ccache; do
-            if [ "$pkg" = "bash" ]; then
-              BVER=$(bash --version | head -1)
-              echo "bash: $BVER"
-              case "$BVER" in *"version 3."*) NEED="$NEED bash" ;; esac
-            elif ! command -v "$pkg" >/dev/null 2>&1; then
-              NEED="$NEED $pkg"
-            else
-              echo "$pkg already installed: $(command -v "$pkg")"
-            fi
+          sw_vers
+          for pkg in jq cmake ninja; do
+            echo "$pkg: $(command -v "$pkg" || echo MISSING)"
           done
-          if [ -n "$NEED" ]; then
-            echo "Installing missing:$NEED"
-            brew install --force-bottle $NEED
-          fi
+          # Homebrew stopped shipping macOS x86_64 bottles in Sep 2026, so avoid
+          # slow brew source builds (ccache/gum pull huge C++ dep trees).
+          BVER=$(bash --version | head -1)
+          echo "bash: $BVER"
+          case "$BVER" in
+            *"version 3."*)
+              echo "Building standalone bash 5.2 (no brew deps)..."
+              curl -fsSL https://ftpmirror.gnu.org/gnu/bash/bash-5.2.37.tar.gz -o /tmp/bash5.tgz
+              tar -xzf /tmp/bash5.tgz -C /tmp
+              (cd /tmp/bash-5.2.37 && ./configure --prefix=/usr/local --without-bash-malloc -q && make -j"$(sysctl -n hw.ncpu)" >/dev/null && sudo make install >/dev/null)
+              rm -rf /tmp/bash5.tgz /tmp/bash-5.2.37
+              /usr/local/bin/bash --version | head -1
+              ;;
+          esac
           if ! command -v gum >/dev/null 2>&1; then
-            echo "Installing gum (binary bottle only, stub fallback)"
-            brew install --force-bottle gum || {
-              printf '#!/bin/sh\nif [ "$1" = "spin" ]; then shift; while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done; [ "$1" = "--" ] && shift; exec "$@"; fi\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
-              sudo chmod +x /usr/local/bin/gum
-            }
+            printf '#!/bin/sh\nif [ "$1" = "spin" ]; then shift; while [ $# -gt 0 ] && [ "$1" != "--" ]; do shift; done; [ "$1" = "--" ] && shift; exec "$@"; fi\nexit 0\n' | sudo tee /usr/local/bin/gum >/dev/null
+            sudo chmod +x /usr/local/bin/gum
           fi
           # build.sh only checks that xcodes exists (Xcode is preinstalled); no bottle needed
           printf '#!/bin/sh\nexit 0\n' | sudo tee /usr/local/bin/xcodes >/dev/null
           sudo chmod +x /usr/local/bin/xcodes
-          sw_vers
           ls -d /Applications/Xcode*.app
           XC=$(ls -d /Applications/Xcode_*.app | sort -V | head -1)
           echo "DEVELOPER_DIR=$XC/Contents/Developer" >> "$GITHUB_ENV"
@@ -151,10 +148,18 @@ jobs:
           xcodebuild -version
           xcrun --find iig
           mkdir -p "$CCACHE_WRAP"
-          for t in clang clang++; do
-            printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
-            chmod +x "$CCACHE_WRAP/$t"
-          done
+          if command -v ccache >/dev/null 2>&1; then
+            for t in clang clang++; do
+              printf '#!/bin/sh\nexec ccache %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+              chmod +x "$CCACHE_WRAP/$t"
+            done
+          else
+            echo "ccache not installed; wrapping clang/clang++ directly"
+            for t in clang clang++; do
+              printf '#!/bin/sh\nexec %s "$@"\n' "$(xcrun -find $t)" > "$CCACHE_WRAP/$t"
+              chmod +x "$CCACHE_WRAP/$t"
+            done
+          fi
           cat "$CCACHE_WRAP/clang"
 
       - name: Restore ccache
@@ -172,9 +177,9 @@ jobs:
           MAKEFLAGS: ${{ inputs.keep_going == 'false' && '' || '-k' }}
         run: |
           set -o pipefail
-          ccache -z
+          if command -v ccache >/dev/null 2>&1; then ccache -z; fi
           bash build.sh 2>&1 | tee ../build.log
-          ccache -s
+          if command -v ccache >/dev/null 2>&1; then ccache -s; fi
 
       - name: Fail if a storage or board patch was skipped
         if: always()
