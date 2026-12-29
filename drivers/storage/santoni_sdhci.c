@@ -460,6 +460,13 @@ static struct {
 	char part[64];                          /* GPT partition name */
 	uint64_t first_block, nblocks;          /* root partition, 512-byte sectors */
 	uint64_t sys_first_block, sys_nblocks;  /* "system" partition, 512-byte sectors */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	struct {
+		char name[12];
+		uint64_t first, nblocks;
+	} ro_parts[5];
+	uint32_t ro_part_count;
+#endif
 	uint32_t sec_count;                     /* EXT_CSD SEC_COUNT, 512-byte units */
 	uint32_t rca;                           /* RCA the card answered with */
 	int cmd1_error;                         /* last CMD1 result (probe) */
@@ -4322,6 +4329,9 @@ santoni_sdhci_find_partition(const char *want)
 	uint64_t sys_first = 0, sys_count = 0;
 	bool sys_found = false;
 	int error;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	se.ro_part_count = 0;
+#endif
 
 	error = santoni_sdhci_read_blocks(1, 1, (void *)b);
 	if (error) {
@@ -4389,6 +4399,20 @@ santoni_sdhci_find_partition(const char *want)
 			    (unsigned long long)last, (unsigned long long)first);
 			return ENXIO;
 		}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		if (se.ro_part_count < 5 &&
+		    (strcmp(name, "modem") == 0 ||
+		     strcmp(name, "modemst1") == 0 ||
+		     strcmp(name, "modemst2") == 0 ||
+		     strcmp(name, "fsg") == 0 ||
+		     strcmp(name, "fsc") == 0)) {
+			uint32_t idx = se.ro_part_count++;
+			strlcpy(se.ro_parts[idx].name, name,
+			    sizeof(se.ro_parts[idx].name));
+			se.ro_parts[idx].first = first;
+			se.ro_parts[idx].nblocks = last - first + 1;
+		}
+#endif
 		if (strcmp(name, "system") == 0) {
 			sys_first = first;
 			sys_count = last - first + 1;
@@ -5357,5 +5381,62 @@ santoni_sdhci_rootdev(dev_t *dev)
 	*dev = se.bdev;
 	return 0;
 }
+
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+/*
+ * Strictly read-only byte reader for cached modem/EFS GPT partitions
+ * (modem, modemst1, modemst2, fsg, fsc). Shares the bounce buffer lock with
+ * strategy() so reads never race rootfs VFS traffic.
+ */
+int
+x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
+{
+	uint64_t first = 0, nblocks = 0, part_bytes;
+	uint8_t *out = (uint8_t *)dst;
+
+	if (want == NULL || (len != 0 && dst == NULL)) {
+		return EINVAL;
+	}
+	if (!se.ready) {
+		return EAGAIN;
+	}
+	for (uint32_t i = 0; i < se.ro_part_count; i++) {
+		if (strcmp(se.ro_parts[i].name, want) == 0) {
+			first = se.ro_parts[i].first;
+			nblocks = se.ro_parts[i].nblocks;
+			break;
+		}
+	}
+	if (nblocks == 0) {
+		return ENOENT;
+	}
+	part_bytes = nblocks * SDHCI_BLOCK;
+	if (off > part_bytes || len > part_bytes - off) {
+		return EINVAL;
+	}
+	for (uint64_t done = 0; done < len;) {
+		uint64_t pos = off + done;
+		uint64_t lba = pos / SDHCI_BLOCK;
+		uint32_t skip = (uint32_t)(pos % SDHCI_BLOCK);
+		uint32_t want_n = (uint32_t)MIN(len - done,
+		    (uint64_t)BOUNCE_SIZE - skip);
+		uint32_t blocks = (skip + want_n + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
+		char *bounce = (char *)(se.dma + DMA_BOUNCE);
+		int err;
+
+		santoni_sdhci_bounce_lock();
+		err = santoni_sdhci_read_blocks(first + lba, blocks, bounce);
+		if (!err) {
+			memcpy(out + done, bounce + skip, want_n);
+		}
+		lck_mtx_unlock(&santoni_sdhci_lock);
+		if (err) {
+			return err;
+		}
+		done += want_n;
+	}
+	return 0;
+}
+#endif
 
 #endif /* ARM64_BOARD_CONFIG_WHYRED || ARM64_BOARD_CONFIG_LAVENDER */

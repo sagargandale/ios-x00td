@@ -1,0 +1,1275 @@
+--- a/bsd/dev/santoni_sdhci.c
++++ b/bsd/dev/santoni_sdhci.c
+@@ -460,6 +460,13 @@
+ 	char part[64];                          /* GPT partition name */
+ 	uint64_t first_block, nblocks;          /* root partition, 512-byte sectors */
+ 	uint64_t sys_first_block, sys_nblocks;  /* "system" partition, 512-byte sectors */
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	struct {
++		char name[12];
++		uint64_t first, nblocks;
++	} ro_parts[5];
++	uint32_t ro_part_count;
++#endif
+ 	uint32_t sec_count;                     /* EXT_CSD SEC_COUNT, 512-byte units */
+ 	uint32_t rca;                           /* RCA the card answered with */
+ 	int cmd1_error;                         /* last CMD1 result (probe) */
+@@ -4322,6 +4329,9 @@
+ 	uint64_t sys_first = 0, sys_count = 0;
+ 	bool sys_found = false;
+ 	int error;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	se.ro_part_count = 0;
++#endif
+ 
+ 	error = santoni_sdhci_read_blocks(1, 1, (void *)b);
+ 	if (error) {
+@@ -4389,6 +4399,20 @@
+ 			    (unsigned long long)last, (unsigned long long)first);
+ 			return ENXIO;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (se.ro_part_count < 5 &&
++		    (strcmp(name, "modem") == 0 ||
++		     strcmp(name, "modemst1") == 0 ||
++		     strcmp(name, "modemst2") == 0 ||
++		     strcmp(name, "fsg") == 0 ||
++		     strcmp(name, "fsc") == 0)) {
++			uint32_t idx = se.ro_part_count++;
++			strlcpy(se.ro_parts[idx].name, name,
++			    sizeof(se.ro_parts[idx].name));
++			se.ro_parts[idx].first = first;
++			se.ro_parts[idx].nblocks = last - first + 1;
++		}
++#endif
+ 		if (strcmp(name, "system") == 0) {
+ 			sys_first = first;
+ 			sys_count = last - first + 1;
+@@ -5358,4 +5382,61 @@
+ 	return 0;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++/*
++ * Strictly read-only byte reader for cached modem/EFS GPT partitions
++ * (modem, modemst1, modemst2, fsg, fsc). Shares the bounce buffer lock with
++ * strategy() so reads never race rootfs VFS traffic.
++ */
++int
++x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
++{
++	uint64_t first = 0, nblocks = 0, part_bytes;
++	uint8_t *out = (uint8_t *)dst;
++
++	if (want == NULL || (len != 0 && dst == NULL)) {
++		return EINVAL;
++	}
++	if (!se.ready) {
++		return EAGAIN;
++	}
++	for (uint32_t i = 0; i < se.ro_part_count; i++) {
++		if (strcmp(se.ro_parts[i].name, want) == 0) {
++			first = se.ro_parts[i].first;
++			nblocks = se.ro_parts[i].nblocks;
++			break;
++		}
++	}
++	if (nblocks == 0) {
++		return ENOENT;
++	}
++	part_bytes = nblocks * SDHCI_BLOCK;
++	if (off > part_bytes || len > part_bytes - off) {
++		return EINVAL;
++	}
++	for (uint64_t done = 0; done < len;) {
++		uint64_t pos = off + done;
++		uint64_t lba = pos / SDHCI_BLOCK;
++		uint32_t skip = (uint32_t)(pos % SDHCI_BLOCK);
++		uint32_t want_n = (uint32_t)MIN(len - done,
++		    (uint64_t)BOUNCE_SIZE - skip);
++		uint32_t blocks = (skip + want_n + SDHCI_BLOCK - 1) / SDHCI_BLOCK;
++		char *bounce = (char *)(se.dma + DMA_BOUNCE);
++		int err;
++
++		santoni_sdhci_bounce_lock();
++		err = santoni_sdhci_read_blocks(first + lba, blocks, bounce);
++		if (!err) {
++			memcpy(out + done, bounce + skip, want_n);
++		}
++		lck_mtx_unlock(&santoni_sdhci_lock);
++		if (err) {
++			return err;
++		}
++		done += want_n;
++	}
++	return 0;
++}
++#endif
++
+ #endif /* ARM64_BOARD_CONFIG_WHYRED || ARM64_BOARD_CONFIG_LAVENDER */
+--- a/iokit/Kernel/arm/SweetBusy.cpp
++++ b/iokit/Kernel/arm/SweetBusy.cpp
+@@ -137,6 +137,1119 @@
+ 		e += sizeof(*h) + h->size;
+ 	}
+ 	return false;
++}
++
++
++#include <sys/errno.h>
++
++extern "C" int x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
++
++/* ---- X00TD Wi-Fi Stage 2 constants (SDM636 / WCN3990) ---- */
++#define XW_RPM_MSGRAM_SZ        0x7000u
++#define XW_RPM_TOC_SZ           256u
++#define XW_RPM_TOC_MAGIC        0x67727430u /* "grt0" */
++#define XW_RPM_TX_ID            0x61703272u /* "ap2r" */
++#define XW_RPM_RX_ID            0x72326170u /* "r2ap" */
++#define XW_APCS_PA              0x17911000ull
++#define XW_APCS_IPC             0x8u
++#define XW_RPM_IRQ_BIT          0u
++#define XW_GCC_PA               0x00100000ull
++#define XW_GCC_GPLL0_VOTE       0x52000u
++#define XW_GCC_APCS_CBCR        0x52004u    /* bit 10 = boot_rom_ahb_clk */
++#define XW_GCC_BIMC_MSS_Q6_AXI  0x4401cu
++#define XW_GCC_MSS_RESTART      0x79000u
++#define XW_GCC_MSS_CFG_AHB      0x8a000u
++#define XW_GCC_MSS_MNOC_BIMC    0x8a004u
++#define XW_GCC_MSS_SNOC_AXI     0x8a03cu
++#define XW_GCC_MSS_Q6_BIMC_AXI  0x8a040u
++
++#define XW_MPSS_PA              0x8ac00000ull
++#define XW_MPSS_SZ              0x07e00000u
++#define XW_MBA_PA               0x94800000ull
++#define XW_MBA_SZ               0x00200000u
++#define XW_POOL_PA              0xe0000000ull
++#define XW_POOL_SZ              0x00100000u
++
++/* QDSP6SS / RMB offsets (Linux qcom_q6v5_mss.c, MSS_SDM660) */
++#define XW_RMB_MBA_IMAGE        0x00u
++#define XW_RMB_PBL_STATUS       0x04u
++#define XW_RMB_MBA_COMMAND      0x08u
++#define XW_RMB_MBA_STATUS       0x0cu
++#define XW_RMB_PMI_META_DATA    0x10u
++#define XW_RMB_PMI_CODE_START   0x14u
++#define XW_RMB_PMI_CODE_LENGTH  0x18u
++
++#define XW_Q6_RESET_REG         0x014u
++#define XW_Q6_GFMUX_CTL         0x020u
++#define XW_Q6_PWR_CTL           0x030u
++#define XW_Q6_V6_MEM_PWR_CTL    0x034u
++#define XW_Q6_XO_CBCR           0x038u
++#define XW_Q6_V62_BHS_STATUS    0x0c4u
++#define XW_Q6_STRAP_ACC         0x110u
++
++#define XW_VMID_HLOS            3u
++#define XW_VMID_MSS_MSA         15u
++#define XW_PERM_RW              6u
++#define XW_PERM_RWX             7u
++#define XW_SCM_MP_ASSIGN        0x42000c16u
++
++#define XW_SMP2P_MAGIC          0x504d5324u
++#define XW_SMP2P_MAX_ENTRY      16u
++#define XW_PT_LOAD              1u
++#define XW_MDT_TYPE_MASK        (7u << 24)
++#define XW_MDT_TYPE_HASH        (2u << 24)
++#define XW_MDT_RELOCATABLE      (1u << 27)
++
++static inline void xw_mb(void) { __asm__ volatile ("dsb sy" ::: "memory"); }
++static inline uint32_t xw_r32(volatile uint8_t *b, uint32_t o) { return *(const volatile uint32_t *)(b + o); }
++static inline void xw_w32(volatile uint8_t *b, uint32_t o, uint32_t v) { xw_mb(); *(volatile uint32_t *)(b + o) = v; }
++
++struct xw_rpm_toc_entry { uint32_t id, offset, size; } __attribute__((packed));
++struct xw_rpm_toc { uint32_t magic, count; struct xw_rpm_toc_entry entries[20]; } __attribute__((packed));
++struct xw_glink_hdr { uint16_t cmd, param1; uint32_t param2; } __attribute__((packed));
++struct xw_glink_tx { struct xw_glink_hdr h; uint32_t chunk, left; } __attribute__((packed));
++struct xw_rpm_hdr { uint32_t svc, len; } __attribute__((packed));
++struct xw_rpm_req { uint32_t msg_id, flags, type, id, data_len; } __attribute__((packed));
++struct xw_rpm_kv { uint32_t key, nbytes, value; } __attribute__((packed));
++
++struct xw_elf32_ehdr {
++	uint8_t  e_ident[16];
++	uint16_t e_type, e_machine;
++	uint32_t e_version, e_entry, e_phoff, e_shoff, e_flags;
++	uint16_t e_ehsize, e_phentsize, e_phnum, e_shentsize, e_shnum, e_shstrndx;
++} __attribute__((packed));
++struct xw_elf32_phdr {
++	uint32_t p_type, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_flags, p_align;
++} __attribute__((packed));
++
++struct xw_smp2p_hdr {
++	uint32_t magic; uint8_t version, features[3];
++	uint16_t local_pid, remote_pid, total, valid; uint32_t flags;
++} __attribute__((packed));
++struct xw_smp2p_entry { char name[16]; uint32_t value; } __attribute__((packed));
++
++/* ---- Read-only FAT16 resolver for "modem" partition ---- */
++struct xw_fat16 {
++	bool ok;
++	uint16_t bps, rsvd, rootent, spf;
++	uint8_t spc, nfats;
++	uint64_t fat_off, root_off, data_off;
++	uint32_t cluster_bytes;
++};
++
++static struct xw_fat16 xw_fat;
++static bool xw_modem_cold;
++
++static bool
++xw_fat16_mount(void)
++{
++	uint8_t bpb[512];
++	int err = EAGAIN;
++	for (int i = 0; i < 60 && err == EAGAIN; i++) {
++		err = x00td_emmc_read_part("modem", 0, bpb, sizeof(bpb));
++		if (err == EAGAIN) {
++			IOSleep(500);
++		}
++	}
++	if (err != 0) {
++		IOLog("X00TD WIFI: FAT16 modem read err=%d\n", err);
++		return false;
++	}
++	if (bpb[510] != 0x55 || bpb[511] != 0xaa) {
++		IOLog("X00TD WIFI: FAT16 bad sig %02x%02x\n", bpb[510], bpb[511]);
++		return false;
++	}
++	memcpy(&xw_fat.bps, bpb + 11, 2);
++	xw_fat.spc = bpb[13];
++	memcpy(&xw_fat.rsvd, bpb + 14, 2);
++	xw_fat.nfats = bpb[16];
++	memcpy(&xw_fat.rootent, bpb + 17, 2);
++	memcpy(&xw_fat.spf, bpb + 22, 2);
++	if (xw_fat.bps != 512 || xw_fat.spc == 0 || xw_fat.spf == 0 || xw_fat.nfats == 0) {
++		IOLog("X00TD WIFI: FAT16 unexpected BPB bps=%u spc=%u spf=%u\n",
++		    xw_fat.bps, xw_fat.spc, xw_fat.spf);
++		return false;
++	}
++	xw_fat.fat_off = (uint64_t)xw_fat.rsvd * xw_fat.bps;
++	xw_fat.root_off = xw_fat.fat_off + (uint64_t)xw_fat.nfats * xw_fat.spf * xw_fat.bps;
++	xw_fat.data_off = xw_fat.root_off + (uint64_t)xw_fat.rootent * 32u;
++	xw_fat.cluster_bytes = (uint32_t)xw_fat.bps * xw_fat.spc;
++	xw_fat.ok = true;
++	IOLog("X00TD WIFI: FAT16 ok bps=%u spc=%u rsvd=%u rootent=%u spf=%u data=%#llx\n",
++	    xw_fat.bps, xw_fat.spc, xw_fat.rsvd, xw_fat.rootent, xw_fat.spf,
++	    (unsigned long long)xw_fat.data_off);
++	return true;
++}
++
++static uint16_t
++xw_fat16_next(uint16_t clus)
++{
++	uint16_t next = 0xffffu;
++	if (clus < 2) {
++		return 0xffffu;
++	}
++	if (x00td_emmc_read_part("modem", xw_fat.fat_off + (uint64_t)clus * 2u,
++	    &next, 2) != 0) {
++		return 0xffffu;
++	}
++	return next;
++}
++
++static void
++xw_fat_name83(const uint8_t ent[32], char out[16])
++{
++	unsigned p = 0, n = 8, e = 3;
++	while (n > 0 && ent[n - 1] == ' ') {
++		n--;
++	}
++	while (e > 0 && ent[8 + e - 1] == ' ') {
++		e--;
++	}
++	for (unsigned i = 0; i < n && p < 14; i++) {
++		char c = (char)ent[i];
++		out[p++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
++	}
++	if (e > 0 && p < 14) {
++		out[p++] = '.';
++		for (unsigned i = 0; i < e && p < 15; i++) {
++			char c = (char)ent[8 + i];
++			out[p++] = (c >= 'A' && c <= 'Z') ? (char)(c + 32) : c;
++		}
++	}
++	out[p] = 0;
++}
++
++static bool
++xw_str_eq_ci(const char *a, const char *b)
++{
++	while (*a && *b) {
++		char ca = (*a >= 'A' && *a <= 'Z') ? (char)(*a + 32) : *a;
++		char cb = (*b >= 'A' && *b <= 'Z') ? (char)(*b + 32) : *b;
++		if (ca != cb) {
++			return false;
++		}
++		a++;
++		b++;
++	}
++	return *a == *b;
++}
++
++static bool
++xw_fat16_find_in_dir(uint16_t dir_clus, const char *want, uint16_t *out_clus,
++    uint32_t *out_size, bool *out_is_dir)
++{
++	uint8_t *buf = NULL;
++	uint32_t buf_sz = 0;
++	bool found = false;
++
++	if (dir_clus == 0) {
++		buf_sz = (uint32_t)xw_fat.rootent * 32u;
++		buf = (uint8_t *)IOMalloc(buf_sz);
++		if (buf && x00td_emmc_read_part("modem", xw_fat.root_off, buf, buf_sz) == 0) {
++			for (uint32_t o = 0; o + 32 <= buf_sz; o += 32) {
++				if (buf[o] == 0) {
++					break;
++				}
++				if (buf[o] == 0xe5 || buf[o + 11] == 0x0f || (buf[o + 11] & 0x08)) {
++					continue;
++				}
++				char nm[16];
++				xw_fat_name83(buf + o, nm);
++				if (xw_str_eq_ci(nm, want)) {
++					memcpy(out_clus, buf + o + 26, 2);
++					memcpy(out_size, buf + o + 28, 4);
++					*out_is_dir = (buf[o + 11] & 0x10) != 0;
++					found = true;
++					break;
++				}
++			}
++		}
++		if (buf) {
++			IOFree(buf, buf_sz);
++		}
++		return found;
++	}
++
++	buf_sz = xw_fat.cluster_bytes;
++	buf = (uint8_t *)IOMalloc(buf_sz);
++	if (buf == NULL) {
++		return false;
++	}
++	uint16_t c = dir_clus;
++	for (int guard = 0; guard < 128 && c >= 2 && c < 0xfff8u && !found; guard++) {
++		uint64_t off = xw_fat.data_off + (uint64_t)(c - 2) * buf_sz;
++		if (x00td_emmc_read_part("modem", off, buf, buf_sz) != 0) {
++			break;
++		}
++		for (uint32_t o = 0; o + 32 <= buf_sz; o += 32) {
++			if (buf[o] == 0) {
++				c = 0xffffu;
++				break;
++			}
++			if (buf[o] == 0xe5 || buf[o + 11] == 0x0f || (buf[o + 11] & 0x08)) {
++				continue;
++			}
++			char nm[16];
++			xw_fat_name83(buf + o, nm);
++			if (xw_str_eq_ci(nm, want)) {
++				memcpy(out_clus, buf + o + 26, 2);
++				memcpy(out_size, buf + o + 28, 4);
++				*out_is_dir = (buf[o + 11] & 0x10) != 0;
++				found = true;
++				break;
++			}
++		}
++		if (!found && c < 0xfff8u) {
++			c = xw_fat16_next(c);
++		}
++	}
++	IOFree(buf, buf_sz);
++	return found;
++}
++
++static bool
++xw_fat16_lookup(const char *path, uint16_t *out_clus, uint32_t *out_size)
++{
++	if (!xw_fat.ok) {
++		return false;
++	}
++	uint16_t cur = 0;
++	const char *p = path;
++	while (*p == '/') {
++		p++;
++	}
++	while (*p) {
++		char comp[16];
++		unsigned n = 0;
++		while (*p && *p != '/' && n < 15) {
++			comp[n++] = *p++;
++		}
++		comp[n] = 0;
++		while (*p == '/') {
++			p++;
++		}
++		uint16_t cl = 0;
++		uint32_t sz = 0;
++		bool is_dir = false;
++		if (!xw_fat16_find_in_dir(cur, comp, &cl, &sz, &is_dir)) {
++			return false;
++		}
++		if (*p == 0) {
++			if (is_dir) {
++				return false;
++			}
++			*out_clus = cl;
++			*out_size = sz;
++			return true;
++		}
++		if (!is_dir) {
++			return false;
++		}
++		cur = cl;
++	}
++	return false;
++}
++
++static int64_t
++xw_fat16_read_file(const char *path, void *dst, uint64_t max)
++{
++	uint16_t c = 0;
++	uint32_t sz = 0;
++	if (!xw_fat16_lookup(path, &c, &sz) || sz > max) {
++		return -1;
++	}
++	uint8_t *out = (uint8_t *)dst;
++	uint32_t left = sz;
++	for (int guard = 0; guard < 8192 && left > 0 && c >= 2 && c < 0xfff8u; guard++) {
++		uint32_t n = (left < xw_fat.cluster_bytes) ? left : xw_fat.cluster_bytes;
++		uint64_t off = xw_fat.data_off + (uint64_t)(c - 2) * xw_fat.cluster_bytes;
++		if (x00td_emmc_read_part("modem", off, out, n) != 0) {
++			return -1;
++		}
++		out += n;
++		left -= n;
++		if (left > 0) {
++			c = xw_fat16_next(c);
++		}
++	}
++	return left == 0 ? (int64_t)sz : -1;
++}
++
++/* ---- RPM-SMD GLINK client (polling, intentless) ---- */
++struct xw_rpm_pipe {
++	volatile uint8_t *tail, *head, *fifo;
++	uint32_t len;
++};
++
++static struct xw_rpm_pipe xw_rpm_rx, xw_rpm_tx;
++static volatile uint8_t *xw_apcs;
++static uint32_t xw_rpm_rcid, xw_rpm_msg_id = 1;
++static bool xw_rpm_ver_ok, xw_rpm_open_ok;
++
++static bool
++xw_rpm_parse_toc(volatile uint8_t *msgram, bool log_it)
++{
++	uint32_t buf[XW_RPM_TOC_SZ / 4];
++	for (uint32_t i = 0; i < XW_RPM_TOC_SZ / 4; i++) {
++		buf[i] = xw_r32(msgram, XW_RPM_MSGRAM_SZ - XW_RPM_TOC_SZ + i * 4);
++	}
++	const struct xw_rpm_toc *t = (const struct xw_rpm_toc *)buf;
++	if (t->magic != XW_RPM_TOC_MAGIC || t->count > 20) {
++		IOLog("X00TD WIFI: RPM TOC bad magic=%#x count=%u\n", t->magic, t->count);
++		return false;
++	}
++	bzero(&xw_rpm_rx, sizeof(xw_rpm_rx));
++	bzero(&xw_rpm_tx, sizeof(xw_rpm_tx));
++	for (uint32_t i = 0; i < t->count; i++) {
++		const struct xw_rpm_toc_entry *e = &t->entries[i];
++		if (e->offset > XW_RPM_MSGRAM_SZ || e->offset + e->size > XW_RPM_MSGRAM_SZ) {
++			continue;
++		}
++		if (log_it) {
++			IOLog("X00TD WIFI: RPM TOC[%u] id=%#x off=%#x size=%#x tail=%u head=%u\n",
++			    i, e->id, e->offset, e->size,
++			    xw_r32(msgram, e->offset), xw_r32(msgram, e->offset + 4));
++		}
++		if (e->id == XW_RPM_RX_ID) {
++			xw_rpm_rx.tail = msgram + e->offset;
++			xw_rpm_rx.head = msgram + e->offset + 4;
++			xw_rpm_rx.fifo = msgram + e->offset + 8;
++			xw_rpm_rx.len = e->size;
++		} else if (e->id == XW_RPM_TX_ID) {
++			xw_rpm_tx.tail = msgram + e->offset;
++			xw_rpm_tx.head = msgram + e->offset + 4;
++			xw_rpm_tx.fifo = msgram + e->offset + 8;
++			xw_rpm_tx.len = e->size;
++		}
++	}
++	return xw_rpm_rx.fifo != NULL && xw_rpm_tx.fifo != NULL;
++}
++
++static uint32_t
++xw_rpm_tx_one(uint32_t head, const uint8_t *src, uint32_t count)
++{
++	uint32_t n1 = (count < xw_rpm_tx.len - head) ? count : (xw_rpm_tx.len - head);
++	for (uint32_t i = 0; i < n1; i += 4) {
++		uint32_t w;
++		memcpy(&w, src + i, 4);
++		*(volatile uint32_t *)(xw_rpm_tx.fifo + head + i) = w;
++	}
++	for (uint32_t i = n1; i < count; i += 4) {
++		uint32_t w;
++		memcpy(&w, src + i, 4);
++		*(volatile uint32_t *)(xw_rpm_tx.fifo + (i - n1)) = w;
++	}
++	head += count;
++	if (head >= xw_rpm_tx.len) {
++		head -= xw_rpm_tx.len;
++	}
++	return head;
++}
++
++static void
++xw_rpm_tx_write(const void *hdr, uint32_t hlen, const void *data, uint32_t dlen)
++{
++	uint32_t tlen = hlen + dlen;
++	uint32_t aligned_dlen = dlen & ~3u;
++	uint8_t padbuf[8] = {};
++	if (aligned_dlen != dlen) {
++		memcpy(padbuf, (const uint8_t *)data + aligned_dlen, dlen - aligned_dlen);
++	}
++	uint32_t pad = ((tlen + 7u) & ~7u) - (tlen & ~3u);
++	uint32_t head = *(const volatile uint32_t *)xw_rpm_tx.head;
++	head = xw_rpm_tx_one(head, (const uint8_t *)hdr, hlen);
++	if (aligned_dlen) {
++		head = xw_rpm_tx_one(head, (const uint8_t *)data, aligned_dlen);
++	}
++	if (pad) {
++		head = xw_rpm_tx_one(head, padbuf, pad);
++	}
++	xw_mb();
++	*(volatile uint32_t *)xw_rpm_tx.head = head;
++	xw_mb();
++	xw_w32(xw_apcs, XW_APCS_IPC, 1u << XW_RPM_IRQ_BIT);
++}
++
++static uint32_t
++xw_rpm_rx_avail(void)
++{
++	uint32_t h = *(const volatile uint32_t *)xw_rpm_rx.head;
++	uint32_t t = *(const volatile uint32_t *)xw_rpm_rx.tail;
++	return h < t ? (xw_rpm_rx.len - t + h) : (h - t);
++}
++
++static void
++xw_rpm_rx_peek(void *dst, uint32_t off, uint32_t count)
++{
++	uint32_t t = *(const volatile uint32_t *)xw_rpm_rx.tail + off;
++	if (t >= xw_rpm_rx.len) {
++		t -= xw_rpm_rx.len;
++	}
++	uint32_t n1 = (count < xw_rpm_rx.len - t) ? count : (xw_rpm_rx.len - t);
++	uint8_t *o = (uint8_t *)dst;
++	for (uint32_t i = 0; i < n1; i += 4) {
++		uint32_t w = *(const volatile uint32_t *)(xw_rpm_rx.fifo + t + i);
++		memcpy(o + i, &w, 4);
++	}
++	for (uint32_t i = n1; i < count; i += 4) {
++		uint32_t w = *(const volatile uint32_t *)(xw_rpm_rx.fifo + (i - n1));
++		memcpy(o + i, &w, 4);
++	}
++}
++
++static void
++xw_rpm_rx_adv(uint32_t count)
++{
++	uint32_t t = *(const volatile uint32_t *)xw_rpm_rx.tail + count;
++	if (t >= xw_rpm_rx.len) {
++		t -= xw_rpm_rx.len;
++	}
++	xw_mb();
++	*(volatile uint32_t *)xw_rpm_rx.tail = t;
++}
++
++static int
++xw_rpm_poll(unsigned ms, bool wait_ack, uint32_t *out_err)
++{
++	for (unsigned t = 0; t < ms; t++) {
++		while (xw_rpm_rx_avail() >= sizeof(struct xw_glink_hdr)) {
++			struct xw_glink_hdr h;
++			xw_rpm_rx_peek(&h, 0, sizeof(h));
++			if (h.cmd == 0) { /* VERSION */
++				struct xw_glink_hdr ack = { 1, 1, 0 };
++				xw_rpm_rx_adv(8);
++				xw_rpm_tx_write(&ack, 8, NULL, 0);
++			} else if (h.cmd == 1) { /* VERSION_ACK */
++				xw_rpm_rx_adv(8);
++				xw_rpm_ver_ok = (h.param1 == 1);
++				IOLog("X00TD WIFI: RPM GLINK VERSION_ACK v=%u feat=%#x\n", h.param1, h.param2);
++			} else if (h.cmd == 2) { /* OPEN */
++				uint32_t adv = (uint32_t)((8 + h.param2 + 7u) & ~7u);
++				struct xw_glink_hdr ack = { 4, h.param1, 0 };
++				xw_rpm_rcid = h.param1;
++				xw_rpm_rx_adv(adv);
++				xw_rpm_tx_write(&ack, 8, NULL, 0);
++			} else if (h.cmd == 4) { /* OPEN_ACK */
++				xw_rpm_rx_adv(8);
++				xw_rpm_open_ok = (h.param1 == 1);
++				IOLog("X00TD WIFI: RPM GLINK OPEN_ACK lcid=%u\n", h.param1);
++			} else if (h.cmd == 9 || h.cmd == 12) { /* TX_DATA / CONT */
++				uint32_t avail = xw_rpm_rx_avail();
++				if (avail < 16) {
++					break;
++				}
++				struct xw_glink_tx th;
++				xw_rpm_rx_peek(&th, 0, 16);
++				uint32_t al = (th.chunk + 3u) & ~3u;
++				uint32_t adv = (uint32_t)((16 + th.chunk + 7u) & ~7u);
++				if (avail < adv) {
++					break;
++				}
++				uint8_t pbuf[256] = {};
++				if (al > 0 && al <= sizeof(pbuf)) {
++					xw_rpm_rx_peek(pbuf, 16, al);
++				}
++				xw_rpm_rx_adv(adv);
++				if (wait_ack && th.chunk >= 8) {
++					struct xw_rpm_hdr rh;
++					memcpy(&rh, pbuf, 8);
++					uint32_t st = 0;
++					char errtxt[32] = {};
++					uint32_t o = 8;
++					while (o + 8 <= 8 + rh.len && o + 8 <= th.chunk) {
++						uint32_t mt, ml;
++						memcpy(&mt, pbuf + o, 4);
++						memcpy(&ml, pbuf + o + 4, 4);
++						if (mt == 0x00727265u) { /* "err\0" */
++							uint32_t c = ml < 31 ? ml : 31;
++							if (o + 8 + c <= th.chunk) {
++								memcpy(errtxt, pbuf + o + 8, c);
++							}
++							st = 1;
++							IOLog("X00TD WIFI: RPM ERR '%s'\n", errtxt);
++						}
++						o += 8 + ((ml + 3u) & ~3u);
++					}
++					if (out_err) {
++						*out_err = st;
++					}
++					return st == 0 ? 0 : -1;
++				}
++			} else {
++				IOLog("X00TD WIFI: RPM GLINK rx cmd=%u p1=%u p2=%#x\n", h.cmd, h.param1, h.param2);
++				xw_rpm_rx_adv(8);
++			}
++		}
++		if (!wait_ack && xw_rpm_ver_ok && xw_rpm_open_ok) {
++			return 0;
++		}
++		IOSleep(1);
++	}
++	return -1;
++}
++
++static bool
++xw_rpm_connect(volatile uint8_t *msgram)
++{
++	xw_rpm_ver_ok = false;
++	xw_rpm_open_ok = false;
++	if (!xw_rpm_parse_toc(msgram, false)) {
++		return false;
++	}
++	*(volatile uint32_t *)xw_rpm_tx.head = 0;
++	*(volatile uint32_t *)xw_rpm_rx.tail = 0;
++	xw_mb();
++	struct xw_glink_hdr ver = { 0, 1, 0 };
++	xw_rpm_tx_write(&ver, 8, NULL, 0);
++	for (unsigned i = 0; i < 500 && !xw_rpm_ver_ok; i++) {
++		(void)xw_rpm_poll(1, false, NULL);
++	}
++	if (!xw_rpm_ver_ok) {
++		IOLog("X00TD WIFI: RPM GLINK version handshake timeout\n");
++		return false;
++	}
++	struct { struct xw_glink_hdr h; char name[16]; } __attribute__((packed)) op = {};
++	const char ch[] = "rpm_requests";
++	op.h.cmd = 2;
++	op.h.param1 = 1;
++	op.h.param2 = (uint32_t)(sizeof(ch));
++	memcpy(op.name, ch, sizeof(ch));
++	xw_rpm_tx_write(&op, 24, NULL, 0);
++	for (unsigned i = 0; i < 500 && !xw_rpm_open_ok; i++) {
++		(void)xw_rpm_poll(1, false, NULL);
++	}
++	if (!xw_rpm_open_ok) {
++		IOLog("X00TD WIFI: RPM GLINK open timeout\n");
++		return false;
++	}
++	return true;
++}
++
++static int
++xw_rpm_write_kv(uint32_t type, uint32_t id, const struct xw_rpm_kv *kvs, uint32_t nkv, const char *label)
++{
++	struct {
++		struct xw_rpm_hdr rh;
++		struct xw_rpm_req rq;
++		struct xw_rpm_kv kv[4];
++	} __attribute__((packed)) pkt = {};
++	uint32_t dlen = nkv * sizeof(struct xw_rpm_kv);
++	pkt.rh.svc = 0x00716572u; /* "req\0" */
++	pkt.rh.len = (uint32_t)sizeof(struct xw_rpm_req) + dlen;
++	pkt.rq.msg_id = xw_rpm_msg_id++;
++	pkt.rq.flags = 0; /* QCOM_SMD_RPM_ACTIVE_STATE */
++	pkt.rq.type = type;
++	pkt.rq.id = id;
++	pkt.rq.data_len = dlen;
++	memcpy(pkt.kv, kvs, dlen);
++	uint32_t sz = (uint32_t)sizeof(struct xw_rpm_hdr) + pkt.rh.len;
++	struct xw_glink_tx th = { { 9, 1, 0 }, sz, 0 };
++	xw_rpm_tx_write(&th, 16, &pkt, sz);
++	uint32_t err = 0;
++	int r = xw_rpm_poll(1000, true, &err);
++	IOLog("X00TD WIFI: RPM vote %s (%#x:%u) -> %s err=%u\n",
++	    label, type, id, r == 0 ? "OK" : "FAIL", err);
++	return r;
++}
++
++/* ---- SCM hypervisor memory assignment (SCM 0x0c / 0x16) ---- */
++static uint8_t *xw_pool_va;
++static uint64_t xw_pool_used;
++
++static void *
++xw_pool_alloc(uint64_t size, uint64_t *pa)
++{
++	size = (size + 0xfffu) & ~0xfffu;
++	if (xw_pool_va == NULL || xw_pool_used + size > XW_POOL_SZ) {
++		return NULL;
++	}
++	*pa = XW_POOL_PA + xw_pool_used;
++	void *va = xw_pool_va + xw_pool_used;
++	xw_pool_used += size;
++	bzero(va, size);
++	return va;
++}
++
++static uint64_t
++xw_scm_assign(uint64_t addr, uint64_t size, const uint32_t *src_v, uint32_t src_n,
++    const uint32_t *dst_v, const uint32_t *dst_p, uint32_t dst_n)
++{
++	uint64_t pa = 0;
++	uint64_t *p = (uint64_t *)xw_pool_alloc(0x1000, &pa);
++	if (p == NULL) {
++		return ~0ull;
++	}
++	p[0] = addr;
++	p[1] = size;
++	uint32_t *src = (uint32_t *)(p + 8);
++	for (uint32_t i = 0; i < src_n && i < 8; i++) {
++		src[i] = src_v[i];
++	}
++	uint32_t *dst = (uint32_t *)(p + 16);
++	for (uint32_t i = 0; i < dst_n && i < 8; i++) {
++		dst[6 * i] = dst_v[i];
++		dst[6 * i + 1] = dst_p[i];
++	}
++	p[32] = src_n * 4u;
++	p[33] = pa + 0x80;
++	p[34] = dst_n * 24u;
++	p[35] = 0;
++	xw_mb();
++	uint64_t arginfo = 7u | (1u << 4) | (1u << 8) | (1u << 12);
++	register uint64_t x0 __asm__("x0") = XW_SCM_MP_ASSIGN;
++	register uint64_t x1 __asm__("x1") = arginfo;
++	register uint64_t x2 __asm__("x2") = pa;
++	register uint64_t x3 __asm__("x3") = 16;
++	register uint64_t x4 __asm__("x4") = pa + 0x40;
++	register uint64_t x5 __asm__("x5") = pa + 0x100;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
++	      "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++	      "x16", "x17", "memory");
++	for (unsigned n = 0; x0 == 1 && n < 100000; n++) {
++		x0 = 1; x1 = arginfo; x2 = pa; x3 = 16; x4 = pa + 0x40; x5 = pa + 0x100; x7 = 0;
++		__asm__ volatile ("smc #0"
++		    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
++		      "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++		    :
++		    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++		      "x16", "x17", "memory");
++	}
++	IOLog("X00TD WIFI: SCM assign %#llx+%#llx src=%u dst=%u -> ret=%#llx res=%#llx\n",
++	    (unsigned long long)addr, (unsigned long long)size, src_n, dst_n,
++	    (unsigned long long)x0, (unsigned long long)x1);
++	return x0 != 0 ? x0 : x1;
++}
++
++static bool
++xw_clk_enable(volatile uint8_t *gcc, uint32_t off, uint32_t bit, const char *name)
++{
++	uint32_t before = xw_r32(gcc, off);
++	xw_w32(gcc, off, before | bit);
++	uint32_t after = xw_r32(gcc, off);
++	/* Only branch CBCR regs have CLKOFF at bit 31 */
++	bool clkoff_ok = true;
++	if (off != XW_GCC_APCS_CBCR) {
++		clkoff_ok = false;
++		for (int i = 0; i < 200; i++) {
++			after = xw_r32(gcc, off);
++			if ((after & (1u << 31)) == 0) {
++				clkoff_ok = true;
++				break;
++			}
++			IODelay(1);
++		}
++	}
++	IOLog("X00TD WIFI: GCC %s (%#x) %#x -> %#x ok=%d\n", name, off, before, after, clkoff_ok);
++	return clkoff_ok;
++}
++
++static void
++xw_wait_smp2p_ready(void)
++{
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
++	    XW_SMEM_PA, XW_SMEM_SIZE, kIODirectionInOut);
++	IOMemoryMap *sm = md ? md->map(kIOMapWriteCombineCache) : NULL;
++	if (md) {
++		md->release();
++	}
++	if (!sm) {
++		return;
++	}
++	const uint8_t *smem = (const uint8_t *)sm->getVirtualAddress();
++	const struct xw_smem_pt *pt = (const struct xw_smem_pt *)(smem + XW_SMEM_SIZE - 0x1000);
++	const struct xw_smem_pt_entry *ent = (const struct xw_smem_pt_entry *)(pt + 1);
++	uint32_t part_off = 0;
++	for (uint32_t i = 0; i < pt->num_entries && i < 64; i++) {
++		if ((ent[i].host0 == 0 && ent[i].host1 == 1) ||
++		    (ent[i].host0 == 1 && ent[i].host1 == 0)) {
++			part_off = ent[i].offset;
++			break;
++		}
++	}
++	for (unsigned ms = 0; part_off && ms < 15000; ms += 50) {
++		const struct xw_smem_part_hdr *p = (const struct xw_smem_part_hdr *)(smem + part_off);
++		if (memcmp(p->magic, "$PRT", 4) == 0 && p->free_uncached <= p->size && p->size <= XW_SMEM_SIZE) {
++			const uint8_t *e = smem + part_off + sizeof(*p);
++			const uint8_t *end = smem + part_off + p->free_uncached;
++			while (e + sizeof(struct xw_smem_priv_entry) <= end) {
++				const struct xw_smem_priv_entry *h = (const struct xw_smem_priv_entry *)e;
++				if (h->canary != 0xa5a5u || h->size > p->size) {
++					break;
++				}
++				if (h->item == XW_ITEM_SMP2P_IN && h->size >= sizeof(struct xw_smp2p_hdr)) {
++					const struct xw_smp2p_hdr *sh = (const struct xw_smp2p_hdr *)(e + sizeof(*h));
++					if (sh->magic == XW_SMP2P_MAGIC) {
++						const struct xw_smp2p_entry *se = (const struct xw_smp2p_entry *)(sh + 1);
++						for (uint32_t k = 0; k < sh->valid && k < XW_SMP2P_MAX_ENTRY; k++) {
++							if (strncmp(se[k].name, "slave-kernel", 12) == 0 && se[k].value != 0) {
++								IOLog("X00TD WIFI: SMP2P slave-kernel=%#x at t=%u ms!\n", se[k].value, ms);
++								sm->release();
++								return;
++							}
++						}
++					}
++				}
++				e += sizeof(*h) + h->size;
++			}
++		}
++		IOSleep(50);
++	}
++	IOLog("X00TD WIFI: SMP2P slave-kernel timeout after 15s\n");
++	sm->release();
++}
++
++static bool
++xw_boot_mpss(volatile uint8_t *gcc, volatile uint8_t *q6, volatile uint8_t *rmb)
++{
++	IOMemoryDescriptor *pmd = IOMemoryDescriptor::withPhysicalAddress(
++	    XW_POOL_PA, XW_POOL_SZ, kIODirectionInOut);
++	IOMemoryMap *pmap = pmd ? pmd->map(kIOMapWriteCombineCache) : NULL;
++	if (pmd) {
++		pmd->release();
++	}
++	if (!pmap) {
++		IOLog("X00TD WIFI: pool map failed\n");
++		return false;
++	}
++	xw_pool_va = (uint8_t *)pmap->getVirtualAddress();
++	xw_pool_used = 0;
++
++	uint16_t mba_c = 0, mdt_c = 0;
++	uint32_t mba_sz = 0, mdt_sz = 0;
++	if (!xw_fat16_lookup("image/mba.mbn", &mba_c, &mba_sz) || mba_sz == 0 || mba_sz > XW_MBA_SZ ||
++	    !xw_fat16_lookup("image/modem.mdt", &mdt_c, &mdt_sz) || mdt_sz < sizeof(struct xw_elf32_ehdr)) {
++		IOLog("X00TD WIFI: missing mba.mbn/modem.mdt\n");
++		return false;
++	}
++	/* 1. Copy mba.mbn into pil_mba_region@94800000 */
++	IOMemoryDescriptor *mmd = IOMemoryDescriptor::withPhysicalAddress(
++	    XW_MBA_PA, XW_MBA_SZ, kIODirectionInOut);
++	IOMemoryMap *mmap = mmd ? mmd->map(kIOMapWriteCombineCache) : NULL;
++	if (mmd) {
++		mmd->release();
++	}
++	if (!mmap) {
++		return false;
++	}
++	int64_t got = xw_fat16_read_file("image/mba.mbn", (void *)mmap->getVirtualAddress(), XW_MBA_SZ);
++	xw_mb();
++	mmap->release();
++	IOLog("X00TD WIFI: mba.mbn loaded %lld/%u B\n", (long long)got, mba_sz);
++	if (got != (int64_t)mba_sz) {
++		return false;
++	}
++
++	/* 2. Deassert MSS_RESTART and assign mpss + mba to MSS_MSA */
++	IOLog("X00TD WIFI: MSS_RESTART before=%#x\n", xw_r32(gcc, XW_GCC_MSS_RESTART));
++	xw_w32(gcc, XW_GCC_MSS_RESTART, 0);
++	const uint32_t src_hlos[1] = { XW_VMID_HLOS };
++	const uint32_t dst_msa[1] = { XW_VMID_MSS_MSA };
++	const uint32_t perm_rw[1] = { XW_PERM_RW };
++	if (xw_scm_assign(XW_MPSS_PA, XW_MPSS_SZ, src_hlos, 1, dst_msa, perm_rw, 1) != 0 ||
++	    xw_scm_assign(XW_MBA_PA, XW_MBA_SZ, src_hlos, 1, dst_msa, perm_rw, 1) != 0) {
++		return false;
++	}
++
++	/* 3. Write RMB_MBA_IMAGE and run exact MSS_SDM660 q6v5proc_reset() */
++	xw_w32(rmb, XW_RMB_MBA_IMAGE, (uint32_t)XW_MBA_PA);
++	xw_w32(q6, XW_Q6_STRAP_ACC, 0x20u);
++	xw_w32(q6, XW_Q6_RESET_REG, xw_r32(q6, XW_Q6_RESET_REG) | 0x7u);
++	xw_w32(q6, XW_Q6_XO_CBCR, xw_r32(q6, XW_Q6_XO_CBCR) | 1u);
++	bool xo_ok = false;
++	for (int i = 0; i < 200; i++) {
++		if ((xw_r32(q6, XW_Q6_XO_CBCR) & (1u << 31)) == 0) {
++			xo_ok = true;
++			break;
++		}
++		IODelay(1);
++	}
++	if (!xo_ok) {
++		IOLog("X00TD WIFI: Q6 XO_CBCR timeout\n");
++		return false;
++	}
++	uint32_t pwr = xw_r32(q6, XW_Q6_PWR_CTL) | (1u << 24); /* BHS_ON */
++	xw_w32(q6, XW_Q6_PWR_CTL, pwr);
++	(void)xw_r32(q6, XW_Q6_PWR_CTL);
++	IODelay(1);
++	bool bhs_ok = false;
++	for (int i = 0; i < 200; i++) {
++		if (xw_r32(q6, XW_Q6_V62_BHS_STATUS) & 1u) {
++			bhs_ok = true;
++			break;
++		}
++		IODelay(1);
++	}
++	if (!bhs_ok) {
++		IOLog("X00TD WIFI: Q6 BHS_EN_REST_ACK timeout\n");
++		return false;
++	}
++	pwr |= (1u << 25); /* LDO_BYP */
++	xw_w32(q6, XW_Q6_PWR_CTL, pwr);
++	pwr = (xw_r32(q6, XW_Q6_PWR_CTL) & ~(1u << 22)) | (1u << 18) | (1u << 19);
++	xw_w32(q6, XW_Q6_PWR_CTL, pwr);
++	uint32_t mp = xw_r32(q6, XW_Q6_V6_MEM_PWR_CTL);
++	for (int bit = 28; bit >= 0; bit--) {
++		mp |= (1u << bit);
++		xw_w32(q6, XW_Q6_V6_MEM_PWR_CTL, mp);
++		mp = xw_r32(q6, XW_Q6_V6_MEM_PWR_CTL);
++		IODelay(1);
++	}
++	pwr = xw_r32(q6, XW_Q6_PWR_CTL) & ~((1u << 21) | (1u << 20)); /* CLAMP_WL | CLAMP_IO */
++	xw_w32(q6, XW_Q6_PWR_CTL, pwr);
++	xw_w32(q6, XW_Q6_RESET_REG, xw_r32(q6, XW_Q6_RESET_REG) & ~(1u << 1)); /* CORE_ARES */
++	xw_w32(q6, XW_Q6_GFMUX_CTL, xw_r32(q6, XW_Q6_GFMUX_CTL) | (1u << 1));  /* CLK_ENABLE */
++	xw_w32(q6, XW_Q6_RESET_REG, xw_r32(q6, XW_Q6_RESET_REG) & ~1u);         /* STOP_CORE */
++
++	/* Wait PBL == 1, then MBA == 1|2 */
++	uint32_t pbl = 0, mba_st = 0;
++	for (int i = 0; i < 1000 && (pbl = xw_r32(rmb, XW_RMB_PBL_STATUS)) == 0; i++) {
++		IOSleep(1);
++	}
++	IOLog("X00TD WIFI: RMB_PBL_STATUS=%#x\n", pbl);
++	if (pbl != 1) {
++		return false;
++	}
++	for (int i = 0; i < 5000 && (mba_st = xw_r32(rmb, XW_RMB_MBA_STATUS)) == 0; i++) {
++		IOSleep(1);
++	}
++	IOLog("X00TD WIFI: RMB_MBA_STATUS=%#x\n", mba_st);
++	if (mba_st != 1 && mba_st != 2) {
++		return false;
++	}
++
++	/* 4. Authenticate modem.mdt metadata */
++	uint8_t *mdt = (uint8_t *)IOMalloc(mdt_sz);
++	if (!mdt || xw_fat16_read_file("image/modem.mdt", mdt, mdt_sz) != (int64_t)mdt_sz) {
++		if (mdt) {
++			IOFree(mdt, mdt_sz);
++		}
++		return false;
++	}
++	xw_w32(rmb, XW_RMB_PMI_CODE_LENGTH, 0);
++	uint64_t meta_pa = 0;
++	uint8_t *meta = (uint8_t *)xw_pool_alloc(mdt_sz, &meta_pa);
++	memcpy(meta, mdt, mdt_sz);
++	xw_mb();
++	(void)xw_scm_assign(meta_pa, (mdt_sz + 0xfffu) & ~0xfffu, src_hlos, 1, dst_msa, perm_rw, 1);
++	xw_w32(rmb, XW_RMB_PMI_META_DATA, (uint32_t)meta_pa);
++	xw_w32(rmb, XW_RMB_MBA_COMMAND, 1u); /* META_DATA_READY */
++	int32_t st = 0;
++	for (int i = 0; i < 1000 && (st = (int32_t)xw_r32(rmb, XW_RMB_MBA_STATUS)) == 0; i++) {
++		IOSleep(1);
++	}
++	IOLog("X00TD WIFI: meta auth status=%d\n", st);
++	const uint32_t perm_rwx[1] = { XW_PERM_RWX };
++	(void)xw_scm_assign(meta_pa, (mdt_sz + 0xfffu) & ~0xfffu, dst_msa, 1, src_hlos, perm_rwx, 1);
++	if (st != 3) { /* RMB_MBA_META_DATA_AUTH_SUCCESS */
++		IOFree(mdt, mdt_sz);
++		return false;
++	}
++
++	/* 5. Reclaim mpss to HLOS, then share {HLOS:RWX, MSS_MSA:RW} for segment copy */
++	const uint32_t both_v[2] = { XW_VMID_HLOS, XW_VMID_MSS_MSA };
++	const uint32_t both_p[2] = { XW_PERM_RWX, XW_PERM_RW };
++	(void)xw_scm_assign(XW_MPSS_PA, XW_MPSS_SZ, dst_msa, 1, src_hlos, perm_rwx, 1);
++	if (xw_scm_assign(XW_MPSS_PA, XW_MPSS_SZ, src_hlos, 1, both_v, both_p, 2) != 0) {
++		IOFree(mdt, mdt_sz);
++		return false;
++	}
++	const struct xw_elf32_ehdr *eh = (const struct xw_elf32_ehdr *)mdt;
++	const struct xw_elf32_phdr *ph = (const struct xw_elf32_phdr *)(mdt + eh->e_phoff);
++	uint32_t cum = 0;
++	for (uint32_t i = 0; i < eh->e_phnum; i++) {
++		if (ph[i].p_type != XW_PT_LOAD || ph[i].p_memsz == 0 ||
++		    (ph[i].p_flags & XW_MDT_TYPE_MASK) == XW_MDT_TYPE_HASH) {
++			continue;
++		}
++		if (ph[i].p_paddr < XW_MPSS_PA ||
++		    (ph[i].p_paddr - XW_MPSS_PA) + ph[i].p_memsz > XW_MPSS_SZ ||
++		    ph[i].p_filesz > ph[i].p_memsz) {
++			IOLog("X00TD WIFI: bad seg %u pa=%#x msz=%#x\n", i, ph[i].p_paddr, ph[i].p_memsz);
++			IOFree(mdt, mdt_sz);
++			return false;
++		}
++		uint64_t pa = ph[i].p_paddr & ~0x3fffull;
++		uint64_t off = ph[i].p_paddr - pa;
++		uint64_t len = (off + ph[i].p_memsz + 0x3fffu) & ~0x3fffu;
++		IOMemoryDescriptor *smd = IOMemoryDescriptor::withPhysicalAddress(pa, len, kIODirectionInOut);
++		IOMemoryMap *smap = smd ? smd->map(kIOMapWriteCombineCache) : NULL;
++		if (smd) {
++			smd->release();
++		}
++		if (!smap) {
++			IOFree(mdt, mdt_sz);
++			return false;
++		}
++		uint8_t *dst = (uint8_t *)smap->getVirtualAddress() + off;
++		if (ph[i].p_filesz) {
++			char fn[32];
++			snprintf(fn, sizeof(fn), "image/modem.b%02u", i);
++			int64_t r = xw_fat16_read_file(fn, dst, ph[i].p_filesz);
++			if (r != (int64_t)ph[i].p_filesz) {
++				IOLog("X00TD WIFI: %s read failed (%lld/%u)\n", fn, (long long)r, ph[i].p_filesz);
++				smap->release();
++				IOFree(mdt, mdt_sz);
++				return false;
++			}
++		}
++		if (ph[i].p_memsz > ph[i].p_filesz) {
++			bzero(dst + ph[i].p_filesz, ph[i].p_memsz - ph[i].p_filesz);
++		}
++		xw_mb();
++		smap->release();
++		cum += ph[i].p_memsz;
++		if (xw_r32(rmb, XW_RMB_PMI_CODE_LENGTH) == 0) {
++			xw_w32(rmb, XW_RMB_PMI_CODE_START, (uint32_t)XW_MPSS_PA);
++			xw_w32(rmb, XW_RMB_MBA_COMMAND, 2u); /* LOAD_READY */
++		}
++		xw_w32(rmb, XW_RMB_PMI_CODE_LENGTH, cum);
++		st = (int32_t)xw_r32(rmb, XW_RMB_MBA_STATUS);
++		if (st < 0) {
++			IOLog("X00TD WIFI: MPSS seg %u auth err=%d\n", i, st);
++			IOFree(mdt, mdt_sz);
++			return false;
++		}
++	}
++	IOFree(mdt, mdt_sz);
++	(void)xw_scm_assign(XW_MPSS_PA, XW_MPSS_SZ, both_v, 2, dst_msa, perm_rw, 1);
++	for (int i = 0; i < 10000 && (st = (int32_t)xw_r32(rmb, XW_RMB_MBA_STATUS)) == 0; i++) {
++		IOSleep(1);
++	}
++	IOLog("X00TD WIFI: MPSS AUTH_COMPLETE status=%d (cum=%#x)\n", st, cum);
++	if (st != 4) {
++		return false;
++	}
++	xw_wait_smp2p_ready();
++	return true;
++}
++
++static void
++x00td_wifi_stage2(uint32_t step)
++{
++	vm_offset_t rpm_va = ml_io_map(XW_RPM_MSGRAM_PA, XW_RPM_MSGRAM_SZ);
++	xw_apcs = (volatile uint8_t *)ml_io_map(XW_APCS_PA, 0x1000);
++	vm_offset_t gcc_va = ml_io_map(XW_GCC_PA, 0x90000);
++	if (!rpm_va || !xw_apcs || !gcc_va) {
++		IOLog("X00TD WIFI: stage2 map failed\n");
++		return;
++	}
++	volatile uint8_t *msgram = (volatile uint8_t *)rpm_va;
++	volatile uint8_t *gcc = (volatile uint8_t *)gcc_va;
++
++	/* 2a. Read-only RPM-SMD grt0 TOC dump */
++	(void)xw_rpm_parse_toc(msgram, true);
++
++	/* 2b. Read-only FAT16 modem reader check */
++	if (xw_fat16_mount()) {
++		static const char *const probe[] = {
++			"image/mba.mbn", "image/modem.mdt",
++			"image/wlanmdsp.mbn", "image/bdwlan.bin"
++		};
++		for (unsigned i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
++			uint16_t cl = 0;
++			uint32_t sz = 0;
++			bool ok = xw_fat16_lookup(probe[i], &cl, &sz);
++			IOLog("X00TD WIFI: FAT16 %s -> ok=%d clus=%u size=%u\n", probe[i], ok, cl, sz);
++		}
++		uint16_t mc = 0;
++		uint32_t ms = 0;
++		if (xw_fat16_lookup("image/modem.mdt", &mc, &ms) && ms >= sizeof(struct xw_elf32_ehdr) && ms <= 0x10000) {
++			uint8_t *m = (uint8_t *)IOMalloc(ms);
++			if (m && xw_fat16_read_file("image/modem.mdt", m, ms) == (int64_t)ms) {
++				const struct xw_elf32_ehdr *eh = (const struct xw_elf32_ehdr *)m;
++				uint32_t mn = ~0u, mx = 0;
++				if (memcmp(eh->e_ident, "\x7f" "ELF", 4) == 0 &&
++				    eh->e_phoff + (uint64_t)eh->e_phnum * sizeof(struct xw_elf32_phdr) <= ms) {
++					const struct xw_elf32_phdr *ph = (const struct xw_elf32_phdr *)(m + eh->e_phoff);
++					for (uint32_t i = 0; i < eh->e_phnum; i++) {
++						if (ph[i].p_type == XW_PT_LOAD && ph[i].p_memsz &&
++						    (ph[i].p_flags & XW_MDT_TYPE_MASK) != XW_MDT_TYPE_HASH) {
++							if (ph[i].p_paddr < mn) mn = ph[i].p_paddr;
++							if (ph[i].p_paddr + ph[i].p_memsz > mx) mx = ph[i].p_paddr + ph[i].p_memsz;
++						}
++					}
++					IOLog("X00TD WIFI: modem.mdt ELF ok phdrs=%u span=%#x..%#x\n",
++					    eh->e_phnum, mn, mx);
++				}
++			}
++			if (m) {
++				IOFree(m, ms);
++			}
++		}
++	}
++
++	/* 2c. Enable GCC MSS clocks and safely read MSS qdsp6/rmb */
++	IOLog("X00TD WIFI: GCC GPLL0=%#x MSS_RESTART=%#x\n",
++	    xw_r32(gcc, XW_GCC_GPLL0_VOTE), xw_r32(gcc, XW_GCC_MSS_RESTART));
++	bool ahb_ok = xw_clk_enable(gcc, XW_GCC_MSS_CFG_AHB, 1u, "mss_cfg_ahb");
++	(void)xw_clk_enable(gcc, XW_GCC_APCS_CBCR, 1u << 10, "boot_rom_ahb");
++	(void)xw_clk_enable(gcc, XW_GCC_MSS_MNOC_BIMC, 1u, "mss_mnoc_bimc_axi");
++	(void)xw_clk_enable(gcc, XW_GCC_MSS_SNOC_AXI, 1u, "mss_snoc_axi");
++	(void)xw_clk_enable(gcc, XW_GCC_MSS_Q6_BIMC_AXI, 1u, "mss_q6_bimc_axi");
++	(void)xw_clk_enable(gcc, XW_GCC_BIMC_MSS_Q6_AXI, 1u, "bimc_mss_q6_axi");
++	volatile uint8_t *q6 = NULL, *rmb = NULL;
++	if (ahb_ok) {
++		q6 = (volatile uint8_t *)ml_io_map(XW_MSS_QDSP6_PA, 0x1000);
++		rmb = (volatile uint8_t *)ml_io_map(XW_MSS_RMB_PA, 0x1000);
++		if (q6 && rmb) {
++			IOLog("X00TD WIFI: MSS rst=%#x gfmux=%#x pwr=%#x mem=%#x xo=%#x bhs=%#x\n",
++			    xw_r32(q6, XW_Q6_RESET_REG), xw_r32(q6, XW_Q6_GFMUX_CTL),
++			    xw_r32(q6, XW_Q6_PWR_CTL), xw_r32(q6, XW_Q6_V6_MEM_PWR_CTL),
++			    xw_r32(q6, XW_Q6_XO_CBCR), xw_r32(q6, XW_Q6_V62_BHS_STATUS));
++			IOLog("X00TD WIFI: RMB img=%#x pbl=%#x cmd=%#x sts=%#x\n",
++			    xw_r32(rmb, XW_RMB_MBA_IMAGE), xw_r32(rmb, XW_RMB_PBL_STATUS),
++			    xw_r32(rmb, XW_RMB_MBA_COMMAND), xw_r32(rmb, XW_RMB_MBA_STATUS));
++		}
++	} else {
++		IOLog("X00TD WIFI: skipping MSS reg read (mss_cfg_ahb CLKOFF stayed high)\n");
++	}
++	if (step < 3) {
++		return;
++	}
++
++	/* 3. RPM-SMD GLINK handshake + WCN3990 rails + xo/qdss */
++	if (!xw_rpm_connect(msgram)) {
++		return;
++	}
++	struct xw_rpm_kv en_clk = { 0x62616e45u, 4, 1 }; /* "Enab" = 1 */
++	(void)xw_rpm_write_kv(0x306b6c63u, 0, &en_clk, 1, "xo");
++	(void)xw_rpm_write_kv(0x306b6c63u, 1, &en_clk, 1, "qdss");
++	static const struct { uint32_t id, uv; const char *name; } rails[] = {
++		{  5,  848000, "pm660_l5" },
++		{  6, 1304000, "pm660_l6" },
++		{  9, 1800000, "pm660_l9" },
++		{ 19, 3312000, "pm660_l19" },
++	};
++	for (unsigned i = 0; i < sizeof(rails) / sizeof(rails[0]); i++) {
++		struct xw_rpm_kv kvs[2] = {
++			{ 0x6e657773u, 4, 1 },           /* "swen" = 1 */
++			{ 0x00007675u, 4, rails[i].uv }, /* "uv" */
++		};
++		(void)xw_rpm_write_kv(0x616f646cu, rails[i].id, kvs, 2, rails[i].name);
++	}
++	uint32_t try_icnss = 0;
++	if (PE_parse_boot_argn("x00tdwifi_icnss", &try_icnss, sizeof(try_icnss)) && try_icnss != 0) {
++		vm_offset_t ic = ml_io_map(XW_ICNSS_PA, 0x1000);
++		if (ic) {
++			IOLog("X00TD WIFI: ICNSS[0,4]=%#x %#x\n",
++			    xw_r32((volatile uint8_t *)ic, 0), xw_r32((volatile uint8_t *)ic, 4));
++		}
++	}
++	if (step < 4 || !ahb_ok || !q6 || !rmb) {
++		return;
++	}
++	if (!xw_modem_cold) {
++		IOLog("X00TD WIFI: refusing MPSS boot (modem not confirmed COLD)\n");
++		return;
++	}
++
++	/* 4. Self-auth MBA + MPSS boot (cold start only) */
++	(void)xw_boot_mpss(gcc, q6, rmb);
+ }
+ 
+ static void
+@@ -182,6 +1295,7 @@
+ 					    ent[i].offset, ent[i].size);
+ 				}
+ 			}
++			xw_modem_cold = (modem_part && !modem_warm);
+ 			IOLog("X00TD WIFI: modem_part=%d modem_state=%s\n",
+ 			    modem_part, modem_warm ? "WARM" : "COLD");
+ 		}
+@@ -224,25 +1338,17 @@
+ 		    (unsigned long long)ret, (unsigned long long)res);
+ 	}
+ 
+-	/* Opt-in step 2: MSS registers (may fault if MSS clocks are gated) */
++	/*
++	 * Staged SDM636 / WCN3990 bring-up (0219):
++	 *   x00tdwifi=2: RPM-SMD grt0 TOC dump + FAT16 modem reader verify +
++	 *                GCC MSS branch clocks + guarded MSS qdsp6/rmb reads.
++	 *   x00tdwifi=3: + RPM-SMD GLINK handshake and active votes for
++	 *                pm660_l5/l6/l9/l19 and xo/qdss (optional x00tdwifi_icnss=1).
++	 *   x00tdwifi=4: + pil-q6v55-mss self-auth MBA + MPSS boot and SMP2P
++	 *                "slave-kernel" READY wait (stops before WLFW/CE).
++	 */
+ 	if (x00td_wifi_step >= 2) {
+-		vm_offset_t q6 = ml_io_map(XW_MSS_QDSP6_PA, 0x1000);
+-		vm_offset_t rmb = ml_io_map(XW_MSS_RMB_PA, 0x1000);
+-		if (q6 && rmb) {
+-			const volatile uint32_t *qp = (const volatile uint32_t *)q6;
+-			const volatile uint32_t *rp = (const volatile uint32_t *)rmb;
+-			IOLog("X00TD WIFI: MSS qdsp6[0,4,10]=%#x %#x %#x rmb[0,4,10]=%#x %#x %#x\n",
+-			    qp[0], qp[1], qp[4], rp[0], rp[1], rp[4]);
+-		}
+-	}
+-
+-	/* Opt-in step 3: ICNSS registers (may fault if WCN3990 rails/clocks are off) */
+-	if (x00td_wifi_step >= 3) {
+-		vm_offset_t ic = ml_io_map(XW_ICNSS_PA, 0x1000);
+-		if (ic) {
+-			const volatile uint32_t *ip = (const volatile uint32_t *)ic;
+-			IOLog("X00TD WIFI: ICNSS[0,4]=%#x %#x\n", ip[0], ip[1]);
+-		}
++		x00td_wifi_stage2(x00td_wifi_step);
+ 	}
+ 
+ 	IOLog("X00TD WIFI: survey done\n");

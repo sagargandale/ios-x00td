@@ -1447,6 +1447,17 @@ python3 tools/check_patch.py "$P218" -q \
 	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:XW_SCM_PIL_SUPP'
 echo "ok   0218 ships read-only X00TD Wi-Fi/MPSS survey gated by x00tdwifi=N"
 
+echo "== X00TD-WIFI-STAGE2: FAT16/GCC/RPM-SMD/pil-q6v55-mss bring-up (0219) =="
+P219="xnu/patches/0219-x00td-wifi-stage2-bringup.patch"
+python3 tools/check_patch.py "$P219" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:x00td_emmc_read_part' \
+	--added-contains 'bsd/dev/santoni_sdhci.c:santoni_sdhci_bounce_lock()' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:xw_fat16_mount' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:xw_rpm_connect' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:xw_boot_mpss' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:if (!xw_modem_cold)'
+echo "ok   0219 ships staged X00TD Wi-Fi/MPSS bring-up gated by x00tdwifi=2,3,4"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

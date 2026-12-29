@@ -4828,7 +4828,26 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - `x00tdwifi=3`: also reads `ICNSS` `membase` (`0x18800000`).
   - Verified from `D:\x00td-stock-087\vendor.simg` (read-only `debugfs`): `/etc/wifi/WCNSS_qcom_cfg.ini` and `/firmware/wlan/` present; `modem` firmware (`modem.mdt/.bNN`, `mba.mbn`, `wlanmdsp.mbn`, `bdwlan*`) resides on the phone's `modem` partition.
   - Verified from `dumps/dt_base.tar`: `qcom,icnss@18800000` has `qcom,smmu-s1-bypass`; `WCN3990` rails are `pm660_l5` (`0.8 V`), `pm660_l9_pin_ctrl` (`1.8 V`), `pm660_l6_pin_ctrl` (`1.3 V`), and `pm660_l19_pin_ctrl` (`3.3 V`) via `qcom,rpm-smd`.
+  - **Hardware test (2026-12-29, CI `52446822367` `success` on `macos-15-intel`, `f4d997c`)**:
+    - `shim-boot-0218-wifi1-log.img` (`x00tdwifi=1 sweetlog=1`): booted cleanly to Lock Screen in ~2 min; pulled `SANTONILOG1` ring via TWRP (`dumps/xnu_boot37_wifi1_full.txt`).
+    - **`0217` Battery & RTC confirmed live on hardware**:
+      - `X00TD SPMI: v3 arb=0x30000000 feat=0x3 map0=0x00020800 apids pon=4 smb=7/10 fg=30/31 rtc=74`
+      - `X00TD RTC: raw=1857872 off=1796661362 -> epoch=1798519234` (launchd timestamp `2026-12-28 20:40:35 -0800`, matching TWRP `date -u=1798519420` / `rtc0=1858058` ~3 min later!)
+      - `SWEET BATTERY: x00td 19% (raw=48) 3773mV 129mA ext=1 chg=1 full=0 r1006=0x3/1 r1310=0x10/1` (TWRP 3 min later: `24%`, `3741 mV`, `34 mA`).
+    - **`0218` Wi-Fi survey results**:
+      - `SMEM ver=12 toc=1 ($TOC) entries=8`, `apps<->modem off=0x11b000 size=0x94000 smp2p_in=0`, `global off=0x1000 size=0xf8000`, **`modem_part=1 modem_state=COLD`**.
+      - `RPM-SMD[0..3]= 0xa44c6beb 0xfbce787c 0x25ae97ee 0x45f35edf`, `TCSR mutex3=0`.
+      - `MSA[0..3]= 0xffffffff 0xffffffff 0xffffffff 0xffffffff`.
+      - `TZ PIL_IS_SUPPORTED`: `1 -> ret=0 res=0`, **`4 (MPSS) -> ret=0xffffffff res=0`**, `10 -> ret=0xffffffff res=0`, `12 -> ret=0xffffffff res=0`, `13 -> ret=0 res=0` (confirms `SDM636` uses `pil-q6v55-mss` self-auth MBA/RMB, not TrustZone PAS).
+    - **Modem partition (`mmcblk0p25`, `115343360 B`) inspected read-only in TWRP**:
+      - Standard **FAT16** (`bps=512, spc=32, rsvd=1, nfats=2, rootent=512, spf16=28`).
+      - `ver_info.txt`: `SDM636.LA.3.0-30092-STD.PROD-1.204336.1`, `MPSS.AT.3.1-00784-SDM660_GEN_PACK-1.204336.1`, `WLAN.HL.1.0.1.c2-00531-QCAHLSWMTPLZ-1`.
+      - Contains `mba.mbn` (`238256 B`), `modem.mdt` (`8412 B`, ELF `LOAD SPAN 0x8ac00000..0x92200000`, `118 MiB`, all relocatable, fits inside `modem_fw_region@8ac00000` `126 MiB`; hash `ph[1]` at `0x92200000`), `modem.b00..b28`, `wlanmdsp.mbn` (`3857836 B`), `bdwlan.*` (`19152 B` each), `modemr.jsn`/`modemuw.jsn` (`msm/modem/wlan_pd`, `qmi_instance_id=180` — exact match for `TopazModem.cpp` `pd-mapper`).
+      - `modemst1=mmcblk0p44 (2M)`, `modemst2=mmcblk0p45 (2M)`, `fsg=mmcblk0p11 (2M)`, `fsc=mmcblk0p42 (1024 B)`.
+      - `pm660_l5/l6/l9/l19` and `pm660_s5` are all `disabled` in TWRP by default (will need `RPM-SMD` votes or regulator setup in `0219`).
+      - DT doorbells: `SMP2P` `0x4000` (bit 14), `GLINK` `0x8000` (bit 15 — differs from Topaz bit 12) at `0x17911008`.
 - **Next / Unfinished**:
-  - Test `0218` with `x00tdwifi=1 sweetlog=1` (and check `0217` battery % / RTC lines in the same log!).
+  - Test `0218-wifi2-log` (`x00tdwifi=2 sweetlog=1`) to check if MSS `qdsp6_base`/`rmb_base` are readable without enabling GCC clocks first.
+  - Design `0219`: `SDM636` `pil-q6v55-mss` self-auth boot + `FAT16` read-only `modem` reader + `RPM-SMD` regulator vote research + adapt `TopazModem.cpp` addresses/doorbells (`GLINK` bit 15, `SMEM=0x86000000`, `TCSR=0x01f40000`, `APCS=0x17911000`, `CE` at `0x18800000`).
   - Later: power-button lock reliability + real panel sleep.
-  - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.
+  - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.
