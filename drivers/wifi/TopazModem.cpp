@@ -183,6 +183,7 @@ extern "C" int x00td_emmc_read_part(const char *want, uint64_t off, void *dst, u
 extern "C" bool x00td_fat16_stat(const char *path, uint32_t *out_size);
 extern "C" bool x00td_fat16_read_range(const char *path, uint64_t off, void *dst, uint64_t len);
 extern "C" void x00td_log_flush_now(void);
+extern "C" void x00td_wifi_net_init(void);
 #define MODEM_READ_PART x00td_emmc_read_part
 #else
 #define MODEM_READ_PART sweet_ufs_read_part
@@ -594,6 +595,11 @@ static volatile uint32_t *g_desc;               /* [0] tx tail [1] tx head [2] r
 static uint8_t *g_tx, *g_rx;
 static uint32_t g_rx_len, g_features = GLINK_FEATURES, g_rcid, g_next_intent = 1;
 static bool g_remote_open, g_open_sent, g_open_acked, g_intents_sent, g_intent_req_sent;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static const char *const k_diag_names[3] = { "DIAG_CNTL", "DIAG", "DIAG_CMD" };
+static bool g_diag_on, g_diag_sent, g_diag_acked[3], g_diag_remote[3], g_diag_intents[3];
+static uint32_t g_diag_rcid[3];
+#endif
 static struct { uint32_t id, size; bool used; } g_ri[256];
 static unsigned g_ri_count;
 static uint8_t g_asm[OUR_INTENT_SIZE];
@@ -717,6 +723,33 @@ advertise_intents(uint32_t count, uint32_t size)
 	}
 	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
 }
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static void
+diag_open_one(unsigned idx)
+{
+	struct { struct glink_msg m; char name[16]; } __attribute__((packed)) req = {};
+	size_t nlen = strlen(k_diag_names[idx]) + 1;
+	size_t plen = (nlen + 7u) & ~7u;
+	req.m.cmd = CMD_OPEN;
+	req.m.p1 = (uint16_t)(2 + idx);
+	req.m.p2 = (uint32_t)nlen;
+	memcpy(req.name, k_diag_names[idx], nlen);
+	tx_write(&req, sizeof(struct glink_msg) + plen, NULL, 0);
+}
+static void
+diag_adv_intents(unsigned idx, uint32_t count, uint32_t size)
+{
+	struct { struct glink_msg m; uint32_t pair[2 * OUR_INTENTS]; } __attribute__((packed)) m = {};
+	m.m.cmd = CMD_INTENT;
+	m.m.p1 = (uint16_t)(2 + idx);
+	m.m.p2 = count;
+	for (uint32_t i = 0; i < count && i < OUR_INTENTS; i++) {
+		m.pair[2 * i] = size;
+		m.pair[2 * i + 1] = g_next_intent++;
+	}
+	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
+}
+#endif
 
 static bool
 chan_up(void)
@@ -946,6 +979,18 @@ rx_one(void)
 				send_open();
 			}
 		}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		for (unsigned k = 0; g_diag_on && k < 3; k++) {
+			if (strcmp(name, k_diag_names[k]) == 0) {
+				g_diag_rcid[k] = m.p1;
+				g_diag_remote[k] = true;
+				send_cmd(CMD_OPEN_ACK, m.p1, 0);
+				if (!g_diag_sent) {
+					diag_open_one(k);
+				}
+			}
+		}
+#endif
 		break;
 	}
 	case CMD_OPEN_ACK:
@@ -954,6 +999,12 @@ rx_one(void)
 		if (m.p1 == CHAN_LCID) {
 			g_open_acked = true;
 		}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
+			g_diag_acked[m.p1 - 2] = true;
+			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u", g_ms, k_diag_names[m.p1 - 2], m.p1);
+		}
+#endif
 		break;
 	case CMD_CLOSE:
 		rx_advance(8);
@@ -997,6 +1048,13 @@ rx_one(void)
 		break;
 	case CMD_RX_INTENT_REQ:
 		rx_advance(8);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
+			diag_adv_intents(m.p1 - 2, 1, MAX(m.p2, OUR_INTENT_SIZE));
+			send_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 1);
+			break;
+		}
+#endif
 		advertise_intents(1, MAX(m.p2, OUR_INTENT_SIZE));
 		send_cmd(CMD_RX_INTENT_REQ_ACK, CHAN_LCID, 1);
 		break;
@@ -1026,6 +1084,29 @@ rx_one(void)
 		if (avail < n) {
 			return false;
 		}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		{
+			int dk = -1;
+			for (unsigned k = 0; g_diag_on && k < 3; k++) {
+				if (g_diag_remote[k] && m.p1 == g_diag_rcid[k]) {
+					dk = (int)k;
+					break;
+				}
+			}
+			if (dk >= 0) {
+				rx_advance(n);
+				if (hdr[1] == 0) {
+					if (g_features & 1) {
+						send_cmd(CMD_RX_DONE_W_REUSE, (uint16_t)(2 + dk), m.p2);
+					} else {
+						send_cmd(CMD_RX_DONE, (uint16_t)(2 + dk), m.p2);
+						diag_adv_intents((unsigned)dk, 1, OUR_INTENT_SIZE);
+					}
+				}
+				break;
+			}
+		}
+#endif
 		if (m.cmd == CMD_TX_DATA) {
 			g_asm_len = 0;
 		}
@@ -1110,6 +1191,22 @@ glink_poll(struct smem_part_hdr *part, unsigned ms)
 		g_intents_sent = true;
 		LOG("t=%u ms: IPCRTR open both ways, %u intents sent", ms, OUR_INTENTS);
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	if (g_diag_on && chan_up() && !g_diag_sent) {
+		g_diag_sent = true;
+		for (unsigned k = 0; k < 3; k++) {
+			diag_open_one(k);
+		}
+		LOG("t=%u ms: diag: sent OPEN for DIAG_CNTL/DIAG/DIAG_CMD", ms);
+	}
+	for (unsigned k = 0; g_diag_on && k < 3; k++) {
+		if (g_diag_remote[k] && g_diag_acked[k] && !g_diag_intents[k]) {
+			diag_adv_intents(k, 4, OUR_INTENT_SIZE);
+			g_diag_intents[k] = true;
+			LOG("t=%u ms: diag: %s open both ways, 4 intents sent", ms, k_diag_names[k]);
+		}
+	}
+#endif
 	if (chan_up() && !q_hello_sent) {
 		struct qrtr_ctrl c = { QRTR_TYPE_HELLO, 0, 0, 0, 0 };
 		qrtr_send(QRTR_TYPE_HELLO, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
@@ -6630,8 +6727,16 @@ x00td_modem_handoff_thread(void *arg __unused, wait_result_t wr __unused)
 	}
 	smem = (uint8_t *)smem_map->getVirtualAddress();
 	pool = (uint8_t *)pool_map->getVirtualAddress();
-	LOG("x00td handoff: SMEM ver=%u wifi=%d (smmu-s1-bypass, GLINK irq bit %u)",
-	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), GLINK_IRQ_BIT);
+	{
+		uint32_t d = 0;
+		(void)PE_parse_boot_argn("x00td_diag", &d, sizeof(d));
+		g_diag_on = (d != 0);
+	}
+	if (wifi_enabled()) {
+		x00td_wifi_net_init();
+	}
+	LOG("x00td handoff: SMEM ver=%u wifi=%d diag=%d (anoc2_smmu, GLINK irq bit %u)",
+	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), g_diag_on, GLINK_IRQ_BIT);
 	struct smem_part_hdr *part = smem_partition(0, 1);
 	if (part == NULL) {
 		LOG("x00td handoff: no SMEM apps<->modem partition");

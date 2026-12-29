@@ -4917,6 +4917,6 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
 - **Next / Unfinished (`0224`)**:
   - Point `SMMU_PA`/`WLAN_SID`/`WLAN_SID_MASK` at `anoc2_smmu@0x016C0000` (`0x40000`, SID `0x1A00`, mask `0x1`), dump all 6 `SMR`/`S2CR` slots with sync flushes, call `smmu_identity(0x1A00, 0x1, "WLAN")` before programming CE rings, and add `[7] first RX` + `ms==3000` + `scan done` sync flushes.
   - Verify `HTC` → `WMI` → passive scan prints nearby SSIDs.
-  - Follow-up (`0225`): `DIAG_CNTL`/`DIAG` GLINK keepalive (prevent `dog_hb` `Task starvation: diag` at `t=13.2s`) + `hakios.wlan.cpp` / `hakios.apple80211.c` / `en0` glue wired to `topaz_wlan_*` (already in kernel via `0126`/`0129`/`0130`).
+  - Follow-up (`0225`): pre-built and pushed in parallel (`en0` + `IFNET_SUBFAMILY_WIFI` + iOS 16.5 `Apple80211` ioctl stack in `bsd/dev/x00td_wifi_net.c`, `IO80211Controller`/`HakiosWLAN` in `iokit/Kernel/arm/HakiosWLAN.cpp`, `x00td_wifi_net_init()` hook gated by `wifi=1`, plus gated `x00td_diag=1` GLINK `DIAG_CNTL`/`DIAG`/`DIAG_CMD` opener/drainer).
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

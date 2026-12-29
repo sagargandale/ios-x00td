@@ -1,0 +1,1179 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_i2c1.c			standard
+ bsd/dev/sweet_cpufreq.c			standard
+ bsd/dev/santoni_sdhci.c			standard
++bsd/dev/x00td_wifi_net.c		standard
+ bsd/dev/santoni_touch.c			standard
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+diff --git a/bsd/dev/x00td_wifi_net.c b/bsd/dev/x00td_wifi_net.c
+new file mode 100644
+--- /dev/null
++++ b/bsd/dev/x00td_wifi_net.c
+@@ -0,0 +1,844 @@
++/*
++ * X00TD Wi-Fi BSD network interface (en0) and iOS 16 Apple80211 ioctl glue.
++ * Adapted from drivers/wifi/hakios/hakios.apple80211.c (HakiOS, MIT) and wired
++ * directly to TopazModem's topaz_wlan_* station API (patches 0126/0129/0130).
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++
++#include <kern/kalloc.h>
++#include <kern/locks.h>
++#include <kern/thread.h>
++#include <libkern/libkern.h>
++#include <net/ethernet.h>
++#include <net/if.h>
++#include <net/if_dl.h>
++#include <net/if_ether.h>
++#include <net/if_types.h>
++#include <net/kpi_interface.h>
++#include <net/net_kev.h>
++#include <sys/errno.h>
++#include <sys/kern_event.h>
++#include <sys/kernel.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/proc.h>
++#include <sys/socket.h>
++#include <sys/sockio.h>
++#include <sys/systm.h>
++
++/* ---- TopazModem C API (0126/0129/0130) ---- */
++struct topaz_wlan_bss {
++	uint8_t bssid[6];
++	uint8_t ssid[32], ssid_length;
++	uint16_t frequency;
++	int16_t rssi;
++	uint16_t beacon_interval, capability;
++	uint32_t age_ms;
++	uint16_t elements_length;
++	uint8_t elements[768];
++};
++
++extern void (*topaz_wlan_ready_hook)(void);
++extern void (*topaz_wlan_rx_hook)(const uint8_t *frame, size_t length);
++extern void (*topaz_wlan_link_hook)(bool up);
++extern bool topaz_wlan_ready(void);
++extern int topaz_wlan_scan(void);
++extern bool topaz_wlan_heard(unsigned index, struct topaz_wlan_bss *bss);
++extern void topaz_wlan_address(uint8_t address[6]);
++extern int topaz_wlan_join(const uint8_t *ssid, unsigned ssid_len,
++    const uint8_t *bssid, const uint8_t *pass, unsigned pass_len);
++extern int topaz_wlan_join_pmk(const uint8_t *ssid, unsigned ssid_len,
++    const uint8_t *bssid, const uint8_t pmk[32]);
++extern int topaz_wlan_leave(void);
++extern bool topaz_wlan_joined(void);
++extern bool topaz_wlan_transmit(const uint8_t *frame, size_t length);
++
++extern void HakiosWLANStart(const char *interface, const uint8_t *address);
++void x00td_wifi_net_init(void);
++
++/* ---- Apple80211 iOS 16.5 ioctls & layouts (from hakios.apple80211.c) ---- */
++#define SIOCSA80211             0x802869c8u
++#define SIOCGA80211             0xc02869c9u
++
++struct apple80211req {
++	char req_if_name[16];
++	int32_t req_type;
++	int32_t req_val;
++	uint32_t req_len;
++	user_addr_t req_data __attribute__((aligned(8)));
++};
++
++#define CHANNEL_20MHZ           0x2u
++#define CHANNEL_2GHZ            0x8u
++#define CHANNEL_5GHZ            0x10u
++#define CHANNEL_ACTIVE          0x80u
++#define CHANNEL_DFS             0x100u
++
++struct apple80211_channel {
++	uint32_t version, channel, flags;
++};
++
++struct apple80211_channels {
++	uint32_t version, count;
++	struct apple80211_channel channels[401];
++	uint32_t unused;
++};
++
++struct apple80211_channels_info {
++	uint8_t unknown_0[12];
++	uint16_t count;
++	uint8_t unknown_1[800];
++	uint8_t number[400], indoor[400], dfs[400], passive[400], wide_40[400], wide_80[400];
++	uint8_t unknown_2[1602];
++	uint32_t flags[400];
++	uint8_t unknown_3[3600];
++} __attribute__((packed));
++
++struct apple80211_scan_request {
++	uint32_t version, bss_type;
++	uint8_t bssid[6], unused_0[2];
++	uint32_t ssid_length;
++	uint8_t ssid[32];
++	uint32_t scan_type;
++	uint32_t phy_mode;
++	uint16_t dwell_ms, unused_1;
++	uint32_t rest_ms;
++	uint32_t channel_count;
++	struct apple80211_channel channels[400];
++	uint64_t flags;
++	uint32_t unused_2;
++	uint32_t name_count;
++	uint8_t names[10][56];
++	uint32_t short_ssid, unused_3;
++};
++
++struct apple80211_scan_result {
++	uint32_t version;
++	struct apple80211_channel channel;
++	uint16_t noise_known;
++	int16_t noise, snr, rssi;
++	uint16_t beacon_interval, capability;
++	uint8_t bssid[6];
++	uint8_t rate_count, unused_0;
++	uint32_t rates[15];
++	uint8_t ssid_length, ssid[32], unused_1[3];
++	uint32_t age_ms;
++	uint8_t flags, unused_2;
++	uint16_t elements_length;
++	uint8_t elements[1024];
++};
++
++struct apple80211_assoc {
++	uint32_t version;
++	uint16_t mode, auth_lower, auth_upper, unused_0;
++	uint32_t ssid_length;
++	uint8_t ssid[32];
++	uint8_t bssid[6], unused_1[2];
++	uint32_t key_version, key_length, key_cipher;
++	uint16_t key_flags, key_index;
++	uint8_t key[64];
++	uint8_t rest[0x250 - 0x88];
++};
++
++#define CIPHER_PMK              6
++#define CIPHER_PASSPHRASE       10
++
++struct apple80211_link_changed {
++	uint8_t down, unused_0[3];
++	int32_t rssi;
++	uint16_t snr, noise;
++	uint8_t unused_1[4];
++	uint8_t involuntary, unused_2[3];
++	uint32_t reason, subreason;
++	uint8_t unused_3[4];
++};
++
++_Static_assert(sizeof(struct apple80211_assoc) == 592 &&
++    offsetof(struct apple80211_assoc, key) == 0x48,
++    "apple80211_assoc layout");
++_Static_assert(sizeof(struct apple80211_link_changed) == 32 &&
++    offsetof(struct apple80211_link_changed, reason) == 0x14,
++    "apple80211_link_changed layout");
++_Static_assert(sizeof(struct apple80211_channels) == 4824,
++    "apple80211_channels layout");
++_Static_assert(sizeof(struct apple80211_channels_info) == 10016 &&
++    offsetof(struct apple80211_channels_info, number) == 0x32e &&
++    offsetof(struct apple80211_channels_info, flags) == 0x12d0,
++    "apple80211_channels_info layout");
++_Static_assert(sizeof(struct apple80211_scan_request) == 5456 &&
++    offsetof(struct apple80211_scan_request, channels) == 0x48 &&
++    offsetof(struct apple80211_scan_request, flags) == 0x1308 &&
++    offsetof(struct apple80211_scan_request, names) == 0x1318,
++    "apple80211_scan_request layout");
++_Static_assert(sizeof(struct apple80211_scan_result) == 1164 &&
++    offsetof(struct apple80211_scan_result, ssid_length) == 0x60 &&
++    offsetof(struct apple80211_scan_result, age_ms) == 0x84 &&
++    offsetof(struct apple80211_scan_result, elements) == 0x8c,
++    "apple80211_scan_result layout");
++
++enum {
++	EVENT_POWER_CHANGED = 1,
++	EVENT_SSID_CHANGED = 2,
++	EVENT_BSSID_CHANGED = 3,
++	EVENT_LINK_CHANGED = 4,
++	EVENT_ASSOC_DONE = 9,
++	EVENT_SCAN_DONE = 10,
++};
++
++static const uint16_t k_channels[] = {
++	2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
++	5180, 5200, 5220, 5240, 5260, 5280, 5300, 5320,
++	5500, 5520, 5540, 5560, 5580, 5600, 5620, 5640, 5660, 5680, 5700,
++	5745, 5765, 5785, 5805, 5825,
++};
++static const unsigned k_nchannels = sizeof(k_channels) / sizeof(k_channels[0]);
++static const uint8_t k_bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++static const char k_ifname[16] = "en0";
++
++static LCK_GRP_DECLARE(w_lck_grp, "x00td-wifi");
++static LCK_MTX_DECLARE(w_lck, &w_lck_grp);
++
++static ifnet_t g_ifp;
++static bool g_hooks_set;
++static bool g_attached;
++static bool g_power = true;
++static bool g_scanning;
++static bool g_joining;
++static bool g_linked;
++static bool g_want_scan;
++static bool g_want_join;
++static bool g_want_leave;
++static bool g_join_use_pmk;
++static uint8_t g_join_ssid[32], g_join_ssid_len;
++static uint8_t g_join_bssid[6];
++static uint8_t g_join_key[64], g_join_key_len;
++static uint8_t g_cur_ssid[32], g_cur_ssid_len;
++static uint8_t g_cur_bssid[6];
++static uint16_t g_cur_freq;
++static int16_t g_cur_rssi;
++static struct topaz_wlan_bss g_cur_bss;
++static unsigned g_result_next;
++static uint32_t g_join_result;
++static int w_worker_chan;
++
++static unsigned
++chan_num(unsigned freq)
++{
++	return freq == 2484 ? 14 : freq < 4000 ? (freq - 2407) / 5 : (freq - 5000) / 5;
++}
++
++static void
++chan_fill(struct apple80211_channel *ch, unsigned freq)
++{
++	ch->version = 1;
++	ch->channel = chan_num(freq);
++	ch->flags = CHANNEL_20MHZ | (freq < 4000 ? CHANNEL_2GHZ : CHANNEL_5GHZ) |
++	    CHANNEL_ACTIVE;
++}
++
++static void
++post_80211(uint32_t code, const void *data, uint32_t len)
++{
++	struct kev_msg msg;
++	char name[16];
++
++	bzero(&msg, sizeof(msg));
++	msg.vendor_code = KEV_VENDOR_APPLE;
++	msg.kev_class = KEV_IEEE80211_CLASS;
++	msg.kev_subclass = 1;
++	msg.event_code = code;
++	memcpy(name, k_ifname, sizeof(name));
++	msg.dv[0].data_length = sizeof(name);
++	msg.dv[0].data_ptr = name;
++	if (len != 0) {
++		msg.dv[1].data_length = len;
++		msg.dv[1].data_ptr = __DECONST(void *, data);
++	}
++	kev_post_msg(&msg);
++}
++
++static void
++post_dl_link(bool up)
++{
++	struct kev_msg msg;
++	struct net_event_data ev;
++
++	if (g_ifp == NULL) {
++		return;
++	}
++	bzero(&msg, sizeof(msg));
++	bzero(&ev, sizeof(ev));
++	ev.if_family = IFNET_FAMILY_ETHERNET;
++	ev.if_unit = 0;
++	strlcpy(ev.if_name, "en", sizeof(ev.if_name));
++	msg.vendor_code = KEV_VENDOR_APPLE;
++	msg.kev_class = KEV_NETWORK_CLASS;
++	msg.kev_subclass = KEV_DL_SUBCLASS;
++	msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
++	msg.dv[0].data_length = sizeof(ev);
++	msg.dv[0].data_ptr = &ev;
++	kev_post_msg(&msg);
++}
++
++static int
++give(const struct apple80211req *req, const void *data, size_t len)
++{
++	if (req->req_data == USER_ADDR_NULL) {
++		return 0;
++	}
++	return copyout(data, req->req_data, len < req->req_len ? len : req->req_len);
++}
++
++static int
++give_bss(const struct apple80211req *req, const struct topaz_wlan_bss *b)
++{
++	struct apple80211_scan_result *r = kalloc_data(sizeof(*r), Z_WAITOK | Z_ZERO);
++	unsigned room = sizeof(r->elements);
++	int err;
++
++	if (r == NULL) {
++		return ENOMEM;
++	}
++	if (req->req_len >= sizeof(*r) &&
++	    copyin(req->req_data, r, offsetof(struct apple80211_scan_result, elements)) == 0 &&
++	    r->elements_length < room) {
++		room = r->elements_length;
++	}
++	bzero(r, sizeof(*r));
++	r->version = 1;
++	chan_fill(&r->channel, b->frequency ? b->frequency : 2412);
++	r->rssi = b->rssi;
++	r->beacon_interval = b->beacon_interval;
++	r->capability = b->capability;
++	memcpy(r->bssid, b->bssid, 6);
++	r->ssid_length = b->ssid_length <= 32 ? b->ssid_length : 32;
++	memcpy(r->ssid, b->ssid, r->ssid_length);
++	r->age_ms = b->age_ms;
++	r->elements_length = (uint16_t)(b->elements_length <= room ? b->elements_length : 0);
++	if (r->elements_length != 0) {
++		memcpy(r->elements, b->elements, r->elements_length);
++	}
++	for (unsigned at = 0; at + 2 <= b->elements_length &&
++	    at + 2 + b->elements[at + 1] <= b->elements_length;
++	    at += 2 + b->elements[at + 1]) {
++		for (unsigned i = 0; (b->elements[at] == 1 || b->elements[at] == 50) &&
++		    i < b->elements[at + 1]; i++) {
++			unsigned rate = (b->elements[at + 2 + i] & 0x7f) / 2;
++			if (rate != 0 && rate <= 54 && r->rate_count < 15) {
++				r->rates[r->rate_count++] = rate;
++			}
++		}
++	}
++	err = give(req, r, sizeof(*r));
++	kfree_data(r, sizeof(*r));
++	return err;
++}
++
++static int
++a80211_get(struct apple80211req *req)
++{
++	int err = 0;
++
++	switch (req->req_type) {
++	case 43:
++	case 44: {
++		static const char name[256] = "x00td: WCN3990 (TopazModem)";
++		return give(req, name, sizeof(name));
++	}
++	case 12: {
++		uint8_t bits[13] = { 0 };
++		static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };
++		for (unsigned i = 0; i < sizeof(has); i++) {
++			bits[has[i] / 8] |= (uint8_t)(1u << (has[i] % 8));
++		}
++		return give(req, bits, sizeof(bits));
++	}
++	case 19: {
++		struct {
++			uint32_t version, radios, state[4];
++		} ans = { .version = 1, .radios = 1, .state = { g_power ? 1u : 0u } };
++		return give(req, &ans, sizeof(ans));
++	}
++	case 15:
++		req->req_val = 1; /* APPLE80211_M_STA */
++		return 0;
++	case 27:
++	case 254: {
++		struct apple80211_channels *ans = kalloc_data(sizeof(*ans), Z_WAITOK | Z_ZERO);
++		if (ans == NULL) {
++			return ENOMEM;
++		}
++		ans->version = 1;
++		ans->count = k_nchannels;
++		for (unsigned i = 0; i < k_nchannels; i++) {
++			chan_fill(&ans->channels[i], k_channels[i]);
++		}
++		err = give(req, ans, sizeof(*ans));
++		kfree_data(ans, sizeof(*ans));
++		return err;
++	}
++	case 207: {
++		struct apple80211_channels_info *ans = kalloc_data(sizeof(*ans), Z_WAITOK | Z_ZERO);
++		if (ans == NULL) {
++			return ENOMEM;
++		}
++		ans->count = (uint16_t)k_nchannels;
++		for (unsigned i = 0; i < k_nchannels; i++) {
++			struct apple80211_channel c;
++			chan_fill(&c, k_channels[i]);
++			ans->number[i] = (uint8_t)c.channel;
++			ans->flags[i] = c.flags;
++		}
++		err = give(req, ans, sizeof(*ans));
++		kfree_data(ans, sizeof(*ans));
++		return err;
++	}
++	case 21:
++		lck_mtx_lock(&w_lck);
++		req->req_val = (int32_t)g_join_result;
++		lck_mtx_unlock(&w_lck);
++		return 0;
++	case 11: {
++		struct topaz_wlan_bss *b = kalloc_data(sizeof(*b), Z_WAITOK);
++		unsigned idx;
++		bool ok;
++		if (b == NULL) {
++			return ENOMEM;
++		}
++		lck_mtx_lock(&w_lck);
++		idx = g_result_next++;
++		lck_mtx_unlock(&w_lck);
++		ok = topaz_wlan_heard(idx, b);
++		err = ok ? give_bss(req, b) : EIO;
++		kfree_data(b, sizeof(*b));
++		return err;
++	}
++	case 13:
++		lck_mtx_lock(&w_lck);
++		req->req_val = g_linked ? 4 : g_joining ? 2 : g_scanning ? 1 : 0;
++		lck_mtx_unlock(&w_lck);
++		return 0;
++	case 1:
++		lck_mtx_lock(&w_lck);
++		if (!g_linked) {
++			err = ENXIO;
++		} else {
++			err = give(req, g_cur_ssid, g_cur_ssid_len);
++			if (err == 0) {
++				req->req_len = g_cur_ssid_len;
++			}
++		}
++		lck_mtx_unlock(&w_lck);
++		return err;
++	case 9:
++		lck_mtx_lock(&w_lck);
++		err = !g_linked ? ENXIO : give(req, g_cur_bssid, 6);
++		lck_mtx_unlock(&w_lck);
++		return err;
++	case 4: {
++		struct {
++			uint32_t version;
++			struct apple80211_channel ch;
++		} ans = { .version = 1 };
++		lck_mtx_lock(&w_lck);
++		if (!g_linked) {
++			err = ENXIO;
++		} else {
++			chan_fill(&ans.ch, g_cur_freq ? g_cur_freq : 2412);
++			err = give(req, &ans, sizeof(ans));
++		}
++		lck_mtx_unlock(&w_lck);
++		return err;
++	}
++	case 16: {
++		lck_mtx_lock(&w_lck);
++		int32_t rssi = g_cur_rssi;
++		bool up = g_linked;
++		lck_mtx_unlock(&w_lck);
++		if (!up) {
++			return ENXIO;
++		}
++		struct {
++			uint32_t version, radios, unit;
++			int32_t each[4], all, each_ext[4], all_ext;
++		} ans = { .version = 1, .radios = 1, .each = { rssi }, .all = rssi,
++			  .each_ext = { rssi }, .all_ext = rssi };
++		return give(req, &ans, sizeof(ans));
++	}
++	case 103: {
++		struct topaz_wlan_bss *copy = kalloc_data(sizeof(*copy), Z_WAITOK);
++		bool up;
++		if (copy == NULL) {
++			return ENOMEM;
++		}
++		lck_mtx_lock(&w_lck);
++		up = g_linked;
++		if (up) {
++			*copy = g_cur_bss;
++		}
++		lck_mtx_unlock(&w_lck);
++		err = up ? give_bss(req, copy) : ENXIO;
++		kfree_data(copy, sizeof(*copy));
++		return err;
++	}
++	case 2: {
++		struct {
++			uint32_t version, lower, upper, extended;
++		} ans = { .version = 1, .lower = 1, .upper = 8 };
++		lck_mtx_lock(&w_lck);
++		err = !g_linked ? ENXIO : give(req, &ans, sizeof(ans));
++		lck_mtx_unlock(&w_lck);
++		return err;
++	}
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static int
++a80211_set(const struct apple80211req *req)
++{
++	switch (req->req_type) {
++	case 10: {
++		if (!topaz_wlan_ready()) {
++			return EBUSY;
++		}
++		lck_mtx_lock(&w_lck);
++		g_result_next = 0;
++		g_want_scan = true;
++		lck_mtx_unlock(&w_lck);
++		wakeup(&w_worker_chan);
++		return 0;
++	}
++	case 20: {
++		struct apple80211_assoc *a;
++		int err;
++		if (req->req_len < offsetof(struct apple80211_assoc, rest)) {
++			return EINVAL;
++		}
++		a = kalloc_data(sizeof(*a), Z_WAITOK | Z_ZERO);
++		if (a == NULL) {
++			return ENOMEM;
++		}
++		err = copyin(req->req_data, a, offsetof(struct apple80211_assoc, rest));
++		if (err != 0 || a->ssid_length == 0 || a->ssid_length > 32) {
++			err = err ? err : EINVAL;
++			memset_s(a, sizeof(*a), 0, sizeof(*a));
++			kfree_data(a, sizeof(*a));
++			return err;
++		}
++		if (a->key_length != 0 &&
++		    !((a->key_cipher == CIPHER_PASSPHRASE && a->key_length >= 8 && a->key_length <= 63) ||
++		      (a->key_cipher == CIPHER_PMK && a->key_length == 32))) {
++			memset_s(a, sizeof(*a), 0, sizeof(*a));
++			kfree_data(a, sizeof(*a));
++			return EINVAL;
++		}
++		lck_mtx_lock(&w_lck);
++		g_join_result = 0;
++		g_join_ssid_len = (uint8_t)a->ssid_length;
++		memcpy(g_join_ssid, a->ssid, a->ssid_length);
++		memcpy(g_join_bssid, a->bssid, 6);
++		g_join_use_pmk = (a->key_cipher == CIPHER_PMK && a->key_length == 32);
++		g_join_key_len = (uint8_t)a->key_length;
++		if (a->key_length != 0) {
++			memcpy(g_join_key, a->key, a->key_length);
++		} else {
++			bzero(g_join_key, sizeof(g_join_key));
++		}
++		g_want_join = true;
++		lck_mtx_unlock(&w_lck);
++		memset_s(a, sizeof(*a), 0, sizeof(*a));
++		kfree_data(a, sizeof(*a));
++		wakeup(&w_worker_chan);
++		return 0;
++	}
++	case 22:
++		lck_mtx_lock(&w_lck);
++		g_want_leave = true;
++		lck_mtx_unlock(&w_lck);
++		wakeup(&w_worker_chan);
++		return 0;
++	case 19: {
++		struct {
++			uint32_t version, radios, state[4];
++		} asked;
++		int err;
++		if (req->req_len < sizeof(asked) ||
++		    (err = copyin(req->req_data, &asked, sizeof(asked))) != 0) {
++			return req->req_len < sizeof(asked) ? EINVAL : err;
++		}
++		lck_mtx_lock(&w_lck);
++		g_power = asked.state[0] != 0;
++		lck_mtx_unlock(&w_lck);
++		post_80211(EVENT_POWER_CHANGED, NULL, 0);
++		return 0;
++	}
++	default:
++		return EOPNOTSUPP;
++	}
++}
++
++static errno_t
++x00td_wlan_output(ifnet_t ifp __unused, mbuf_t m)
++{
++	uint8_t buf[1514];
++	size_t len;
++
++	if (m == NULL) {
++		return 0;
++	}
++	len = mbuf_pkthdr_len(m);
++	if (len >= 14 && len <= sizeof(buf)) {
++		if (mbuf_copydata(m, 0, len, buf) == 0) {
++			(void)topaz_wlan_transmit(buf, len);
++		}
++	}
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++x00td_wlan_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	if (cmd == SIOCGA80211 || cmd == SIOCSA80211) {
++		static unsigned said;
++		struct apple80211req *req = (struct apple80211req *)data;
++		bool is_set = (cmd == SIOCSA80211);
++		int err = is_set ? a80211_set(req) : a80211_get(req);
++		if (said++ < 400) {
++			char who[32] = "?";
++			proc_selfname(who, sizeof(who));
++			printf("x00td-wifi: %s %s %d val=%d len=%u -> %d\n",
++			    who, is_set ? "SET" : "GET", req->req_type,
++			    req->req_val, req->req_len, err);
++		}
++		return err;
++	}
++	if (cmd == SIOCSIFFLAGS) {
++		return 0;
++	}
++	if (cmd == SIOCADDMULTI || cmd == SIOCDELMULTI) {
++		return 0;
++	}
++	return ether_ioctl(ifp, (u_int32_t)cmd, data);
++}
++
++static void
++x00td_wlan_rx(const uint8_t *frame, size_t length)
++{
++	mbuf_t m = NULL;
++	struct ifnet_stat_increment_param st;
++
++	if (g_ifp == NULL || length < ETHER_HDR_LEN || length > 1514) {
++		return;
++	}
++	if (mbuf_allocpacket(MBUF_DONTWAIT, length, NULL, &m) != 0 || m == NULL) {
++		return;
++	}
++	if (mbuf_copyback(m, 0, length, frame, MBUF_DONTWAIT) != 0) {
++		mbuf_freem(m);
++		return;
++	}
++	mbuf_pkthdr_setlen(m, length);
++	mbuf_pkthdr_setrcvif(m, g_ifp);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_adj(m, ETHER_HDR_LEN);
++	bzero(&st, sizeof(st));
++	st.packets_in = 1;
++	st.bytes_in = length;
++	(void)ifnet_input(g_ifp, m, &st);
++}
++
++static void
++x00td_wlan_link(bool up)
++{
++	struct apple80211_link_changed ev;
++
++	bzero(&ev, sizeof(ev));
++	ev.down = up ? 0 : 1;
++	lck_mtx_lock(&w_lck);
++	g_linked = up;
++	if (up) {
++		ev.rssi = g_cur_rssi;
++	} else {
++		g_cur_ssid_len = 0;
++		bzero(g_cur_bssid, 6);
++	}
++	lck_mtx_unlock(&w_lck);
++
++	if (g_ifp != NULL) {
++		(void)ifnet_set_flags(g_ifp, up ? (IFF_UP | IFF_RUNNING) : IFF_UP,
++		    IFF_UP | IFF_RUNNING);
++	}
++	post_dl_link(up);
++	post_80211(EVENT_SSID_CHANGED, NULL, 0);
++	post_80211(EVENT_BSSID_CHANGED, NULL, 0);
++	post_80211(EVENT_LINK_CHANGED, &ev, sizeof(ev));
++	printf("x00td-wifi: link %s\n", up ? "UP" : "DOWN");
++}
++
++static void
++x00td_wlan_worker(void *arg __unused, wait_result_t wr __unused)
++{
++	for (;;) {
++		bool do_scan, do_join, do_leave, use_pmk;
++		uint8_t ssid[32], ssid_len, bssid[6], key[64], key_len;
++
++		lck_mtx_lock(&w_lck);
++		while (!g_want_scan && !g_want_join && !g_want_leave) {
++			(void)msleep(&w_worker_chan, &w_lck, PZERO, "x00tdwifiw", NULL);
++		}
++		do_leave = g_want_leave;
++		do_join = g_want_join;
++		do_scan = g_want_scan && !do_join;
++		g_want_leave = g_want_join = g_want_scan = false;
++		if (do_join) {
++			g_joining = true;
++			ssid_len = g_join_ssid_len;
++			memcpy(ssid, g_join_ssid, ssid_len);
++			memcpy(bssid, g_join_bssid, 6);
++			use_pmk = g_join_use_pmk;
++			key_len = g_join_key_len;
++			memcpy(key, g_join_key, sizeof(key));
++			bzero(g_join_key, sizeof(g_join_key));
++		}
++		if (do_scan) {
++			g_scanning = true;
++		}
++		lck_mtx_unlock(&w_lck);
++
++		if (do_leave) {
++			(void)topaz_wlan_leave();
++			x00td_wlan_link(false);
++		}
++		if (do_scan) {
++			int r = topaz_wlan_scan();
++			lck_mtx_lock(&w_lck);
++			g_scanning = false;
++			g_result_next = 0;
++			lck_mtx_unlock(&w_lck);
++			printf("x00td-wifi: scan done -> %d\n", r);
++			post_80211(EVENT_SCAN_DONE, NULL, 0);
++		}
++		if (do_join) {
++			bool any_bssid = (bssid[0] | bssid[1] | bssid[2] |
++			    bssid[3] | bssid[4] | bssid[5]) == 0;
++			int r = use_pmk ?
++			    topaz_wlan_join_pmk(ssid, ssid_len, any_bssid ? NULL : bssid, key) :
++			    topaz_wlan_join(ssid, ssid_len, any_bssid ? NULL : bssid, key, key_len);
++			memset_s(key, sizeof(key), 0, sizeof(key));
++			lck_mtx_lock(&w_lck);
++			g_joining = false;
++			g_join_result = (r == 0) ? 1 : (r == EAUTH) ? 21 : (r == ETIMEDOUT) ? 9 : 2;
++			if (r == 0) {
++				g_cur_ssid_len = ssid_len;
++				memcpy(g_cur_ssid, ssid, ssid_len);
++				memcpy(g_cur_bssid, bssid, 6);
++				bzero(&g_cur_bss, sizeof(g_cur_bss));
++				g_cur_bss.ssid_length = ssid_len;
++				memcpy(g_cur_bss.ssid, ssid, ssid_len);
++				for (unsigned i = 0; i < 64; i++) {
++					struct topaz_wlan_bss tb;
++					if (!topaz_wlan_heard(i, &tb)) {
++						break;
++					}
++					if (tb.ssid_length == ssid_len &&
++					    memcmp(tb.ssid, ssid, ssid_len) == 0) {
++						g_cur_bss = tb;
++						memcpy(g_cur_bssid, tb.bssid, 6);
++						g_cur_freq = tb.frequency;
++						g_cur_rssi = tb.rssi;
++						break;
++					}
++				}
++			}
++			lck_mtx_unlock(&w_lck);
++			printf("x00td-wifi: join done -> %d (result=%u)\n", r, g_join_result);
++			post_80211(EVENT_ASSOC_DONE, NULL, 0);
++			if (r == 0 && topaz_wlan_joined()) {
++				x00td_wlan_link(true);
++			}
++		}
++	}
++}
++
++static void
++x00td_wlan_on_ready(void)
++{
++	struct ifnet_init_eparams init;
++	uint8_t mac[6] = {};
++	errno_t err;
++	thread_t th;
++
++	if (g_attached) {
++		return;
++	}
++	g_attached = true;
++	topaz_wlan_address(mac);
++	bzero(&init, sizeof(init));
++	init.ver = IFNET_INIT_CURRENT_VERSION;
++	init.len = sizeof(init);
++	init.flags = IFNET_INIT_LEGACY;
++	init.name = "en";
++	init.unit = 0;
++	init.family = IFNET_FAMILY_ETHERNET;
++	init.subfamily = IFNET_SUBFAMILY_WIFI;
++	init.type = IFT_ETHER;
++	init.output = x00td_wlan_output;
++	init.demux = ether_demux;
++	init.add_proto = ether_add_proto;
++	init.del_proto = ether_del_proto;
++	init.check_multi = ether_check_multi;
++	init.framer_extended = ether_frameout_extended;
++	init.ioctl = x00td_wlan_ioctl;
++	init.broadcast_addr = k_bcast;
++	init.broadcast_len = sizeof(k_bcast);
++	if ((err = ifnet_allocate_extended(&init, &g_ifp)) != 0) {
++		printf("x00td-wifi: ifnet_allocate_extended failed: %d\n", err);
++		return;
++	}
++	(void)ifnet_set_mtu(g_ifp, 1500);
++	(void)ifnet_set_addrlen(g_ifp, 6);
++	(void)ifnet_set_hdrlen(g_ifp, ETHER_HDR_LEN);
++	(void)ifnet_set_baudrate(g_ifp, 100000000ULL);
++	(void)ifnet_set_lladdr(g_ifp, mac, 6);
++	(void)ifnet_set_flags(g_ifp, IFF_UP | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST,
++	    IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST);
++	struct sockaddr_dl sdl;
++	bzero(&sdl, sizeof(sdl));
++	sdl.sdl_len = sizeof(sdl);
++	sdl.sdl_family = AF_LINK;
++	sdl.sdl_type = IFT_ETHER;
++	sdl.sdl_nlen = 3;
++	memcpy(sdl.sdl_data, "en0", 3);
++	sdl.sdl_alen = 6;
++	memcpy(sdl.sdl_data + 3, mac, 6);
++	if ((err = ifnet_attach(g_ifp, &sdl)) != 0) {
++		printf("x00td-wifi: ifnet_attach en0 failed: %d\n", err);
++		g_ifp = NULL;
++		return;
++	}
++	topaz_wlan_rx_hook = x00td_wlan_rx;
++	topaz_wlan_link_hook = x00td_wlan_link;
++	if (kernel_thread_start(x00td_wlan_worker, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++	HakiosWLANStart("en0", mac);
++	printf("x00td-wifi: attached en0 (%02x:%02x:%02x:**:**:**)\n",
++	    mac[0], mac[1], mac[2]);
++}
++
++void
++x00td_wifi_net_init(void)
++{
++	if (g_hooks_set) {
++		return;
++	}
++	g_hooks_set = true;
++	topaz_wlan_ready_hook = x00td_wlan_on_ready;
++	printf("x00td-wifi: ready hook registered\n");
++}
++
++#endif /* ARM64_BOARD_CONFIG_X00TD */
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -12,6 +12,7 @@
+ iokit/Kernel/arm/SweetCPU.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/TopazModem.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetBusy.cpp                                   optional iokitcpp
++iokit/Kernel/arm/HakiosWLAN.cpp                                  optional iokitcpp
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
+diff --git a/iokit/Kernel/arm/HakiosWLAN.cpp b/iokit/Kernel/arm/HakiosWLAN.cpp
+new file mode 100644
+--- /dev/null
++++ b/iokit/Kernel/arm/HakiosWLAN.cpp
+@@ -0,0 +1,131 @@
++/*
++ * X00TD / HakiosWLAN: IOKit registry objects by which iOS finds en0 as Wi-Fi.
++ * Adapted from drivers/wifi/hakios/hakios.wlan.cpp (HakiOS, MIT).
++ *
++ * Publishes an IO80211Controller under the platform and an IONetworkInterface
++ * subclass (HakiosWLAN) below it with IO80211InterfaceRole="Infrastructure" and
++ * no user client so IO80211.framework falls back cleanly to SIOC{G,S}A80211
++ * ioctls handled by bsd/dev/x00td_wifi_net.c.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <libkern/c++/OSData.h>
++#include <libkern/c++/OSNumber.h>
++
++extern "C" void HakiosWLANStart(const char *interface, const uint8_t *address);
++
++class IO80211Controller : public IOService
++{
++	OSDeclareDefaultStructors(IO80211Controller);
++};
++
++OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++
++class IONetworkInterface : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkInterface);
++};
++
++OSDefineMetaClassAndStructors(IONetworkInterface, IOService);
++
++class HakiosWLAN : public IONetworkInterface
++{
++	OSDeclareDefaultStructors(HakiosWLAN);
++
++public:
++	virtual IOReturn newUserClient(task_t owningTask, void *securityID,
++	    UInt32 type, OSDictionary *properties,
++	    IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(HakiosWLAN, IONetworkInterface);
++
++IOReturn
++HakiosWLAN::newUserClient(task_t owningTask __unused, void *securityID __unused,
++    UInt32 type, OSDictionary *properties __unused,
++    IOUserClient **handler __unused)
++{
++	static unsigned said;
++
++	if (said++ < 8) {
++		IOLog("HakiosWLAN: user client type %u requested (using ioctl path)\n",
++		    (unsigned)type);
++	}
++	return kIOReturnUnsupported;
++}
++
++static IOService *
++publish(IOService *service, IOService *provider, const char *name)
++{
++	if (service == NULL || !service->attach(provider)) {
++		OSSafeReleaseNULL(service);
++		return NULL;
++	}
++	service->setName(name);
++	if (!service->start(provider)) {
++		service->detach(provider);
++		service->release();
++		return NULL;
++	}
++	service->registerService();
++	return service;
++}
++
++void
++HakiosWLANStart(const char *interface, const uint8_t *address)
++{
++	IOService *platform = IOService::getPlatform();
++	IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
++	HakiosWLAN *wlan = OSTypeAlloc(HakiosWLAN);
++	OSData *mac;
++	OSNumber *number;
++
++	if (platform == NULL || controller == NULL || wlan == NULL ||
++	    !controller->init() || !wlan->init()) {
++		OSSafeReleaseNULL(controller);
++		OSSafeReleaseNULL(wlan);
++		IOLog("HakiosWLAN: cannot create services\n");
++		return;
++	}
++	if ((mac = OSData::withBytes(address, 6)) != NULL) {
++		controller->setProperty("IOMACAddress", mac);
++		mac->release();
++	}
++	controller->setProperty("IOBuiltin", true);
++	if ((controller = (IO80211Controller *)publish(controller, platform,
++	    "HakiosWLANController")) == NULL) {
++		wlan->release();
++		IOLog("HakiosWLAN: controller failed to start\n");
++		return;
++	}
++
++	wlan->setProperty("IOInterfaceName", interface);
++	wlan->setProperty("BSD Name", interface);
++	wlan->setProperty("IOInterfaceNamePrefix", "en");
++	if ((number = OSNumber::withNumber(6ULL, 32)) != NULL) { /* IFT_ETHER */
++		wlan->setProperty("IOInterfaceType", number);
++		number->release();
++	}
++	if ((number = OSNumber::withNumber((unsigned long long)(interface[2] - '0'), 32)) != NULL) {
++		wlan->setProperty("IOInterfaceUnit", number);
++		number->release();
++	}
++	wlan->setProperty("IOBuiltin", true);
++	wlan->setProperty("IOPrimaryInterface", true);
++	wlan->setProperty("IO80211InterfaceRole", "Infrastructure");
++	if (publish(wlan, controller, "HakiosWLAN") == NULL) {
++		IOLog("HakiosWLAN: interface service failed to start\n");
++	} else {
++		wlan->release();
++		IOLog("HakiosWLAN: published IO80211Controller/HakiosWLAN for %s\n", interface);
++	}
++	controller->release();
++}
++
++#endif /* ARM64_BOARD_CONFIG_X00TD */
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -183,6 +183,7 @@
+ extern "C" bool x00td_fat16_stat(const char *path, uint32_t *out_size);
+ extern "C" bool x00td_fat16_read_range(const char *path, uint64_t off, void *dst, uint64_t len);
+ extern "C" void x00td_log_flush_now(void);
++extern "C" void x00td_wifi_net_init(void);
+ #define MODEM_READ_PART x00td_emmc_read_part
+ #else
+ #define MODEM_READ_PART sweet_ufs_read_part
+@@ -594,6 +595,11 @@
+ static uint8_t *g_tx, *g_rx;
+ static uint32_t g_rx_len, g_features = GLINK_FEATURES, g_rcid, g_next_intent = 1;
+ static bool g_remote_open, g_open_sent, g_open_acked, g_intents_sent, g_intent_req_sent;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static const char *const k_diag_names[3] = { "DIAG_CNTL", "DIAG", "DIAG_CMD" };
++static bool g_diag_on, g_diag_sent, g_diag_acked[3], g_diag_remote[3], g_diag_intents[3];
++static uint32_t g_diag_rcid[3];
++#endif
+ static struct { uint32_t id, size; bool used; } g_ri[256];
+ static unsigned g_ri_count;
+ static uint8_t g_asm[OUR_INTENT_SIZE];
+@@ -717,6 +723,33 @@
+ 	}
+ 	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
+ }
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static void
++diag_open_one(unsigned idx)
++{
++	struct { struct glink_msg m; char name[16]; } __attribute__((packed)) req = {};
++	size_t nlen = strlen(k_diag_names[idx]) + 1;
++	size_t plen = (nlen + 7u) & ~7u;
++	req.m.cmd = CMD_OPEN;
++	req.m.p1 = (uint16_t)(2 + idx);
++	req.m.p2 = (uint32_t)nlen;
++	memcpy(req.name, k_diag_names[idx], nlen);
++	tx_write(&req, sizeof(struct glink_msg) + plen, NULL, 0);
++}
++static void
++diag_adv_intents(unsigned idx, uint32_t count, uint32_t size)
++{
++	struct { struct glink_msg m; uint32_t pair[2 * OUR_INTENTS]; } __attribute__((packed)) m = {};
++	m.m.cmd = CMD_INTENT;
++	m.m.p1 = (uint16_t)(2 + idx);
++	m.m.p2 = count;
++	for (uint32_t i = 0; i < count && i < OUR_INTENTS; i++) {
++		m.pair[2 * i] = size;
++		m.pair[2 * i + 1] = g_next_intent++;
++	}
++	tx_write(&m, sizeof(struct glink_msg) + 8 * count, NULL, 0);
++}
++#endif
+ 
+ static bool
+ chan_up(void)
+@@ -946,6 +979,18 @@
+ 				send_open();
+ 			}
+ 		}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		for (unsigned k = 0; g_diag_on && k < 3; k++) {
++			if (strcmp(name, k_diag_names[k]) == 0) {
++				g_diag_rcid[k] = m.p1;
++				g_diag_remote[k] = true;
++				send_cmd(CMD_OPEN_ACK, m.p1, 0);
++				if (!g_diag_sent) {
++					diag_open_one(k);
++				}
++			}
++		}
++#endif
+ 		break;
+ 	}
+ 	case CMD_OPEN_ACK:
+@@ -954,6 +999,12 @@
+ 		if (m.p1 == CHAN_LCID) {
+ 			g_open_acked = true;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
++			g_diag_acked[m.p1 - 2] = true;
++			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u", g_ms, k_diag_names[m.p1 - 2], m.p1);
++		}
++#endif
+ 		break;
+ 	case CMD_CLOSE:
+ 		rx_advance(8);
+@@ -997,6 +1048,13 @@
+ 		break;
+ 	case CMD_RX_INTENT_REQ:
+ 		rx_advance(8);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
++			diag_adv_intents(m.p1 - 2, 1, MAX(m.p2, OUR_INTENT_SIZE));
++			send_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 1);
++			break;
++		}
++#endif
+ 		advertise_intents(1, MAX(m.p2, OUR_INTENT_SIZE));
+ 		send_cmd(CMD_RX_INTENT_REQ_ACK, CHAN_LCID, 1);
+ 		break;
+@@ -1026,6 +1084,29 @@
+ 		if (avail < n) {
+ 			return false;
+ 		}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		{
++			int dk = -1;
++			for (unsigned k = 0; g_diag_on && k < 3; k++) {
++				if (g_diag_remote[k] && m.p1 == g_diag_rcid[k]) {
++					dk = (int)k;
++					break;
++				}
++			}
++			if (dk >= 0) {
++				rx_advance(n);
++				if (hdr[1] == 0) {
++					if (g_features & 1) {
++						send_cmd(CMD_RX_DONE_W_REUSE, (uint16_t)(2 + dk), m.p2);
++					} else {
++						send_cmd(CMD_RX_DONE, (uint16_t)(2 + dk), m.p2);
++						diag_adv_intents((unsigned)dk, 1, OUR_INTENT_SIZE);
++					}
++				}
++				break;
++			}
++		}
++#endif
+ 		if (m.cmd == CMD_TX_DATA) {
+ 			g_asm_len = 0;
+ 		}
+@@ -1110,6 +1191,22 @@
+ 		g_intents_sent = true;
+ 		LOG("t=%u ms: IPCRTR open both ways, %u intents sent", ms, OUR_INTENTS);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (g_diag_on && chan_up() && !g_diag_sent) {
++		g_diag_sent = true;
++		for (unsigned k = 0; k < 3; k++) {
++			diag_open_one(k);
++		}
++		LOG("t=%u ms: diag: sent OPEN for DIAG_CNTL/DIAG/DIAG_CMD", ms);
++	}
++	for (unsigned k = 0; g_diag_on && k < 3; k++) {
++		if (g_diag_remote[k] && g_diag_acked[k] && !g_diag_intents[k]) {
++			diag_adv_intents(k, 4, OUR_INTENT_SIZE);
++			g_diag_intents[k] = true;
++			LOG("t=%u ms: diag: %s open both ways, 4 intents sent", ms, k_diag_names[k]);
++		}
++	}
++#endif
+ 	if (chan_up() && !q_hello_sent) {
+ 		struct qrtr_ctrl c = { QRTR_TYPE_HELLO, 0, 0, 0, 0 };
+ 		qrtr_send(QRTR_TYPE_HELLO, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+@@ -6630,8 +6727,16 @@
+ 	}
+ 	smem = (uint8_t *)smem_map->getVirtualAddress();
+ 	pool = (uint8_t *)pool_map->getVirtualAddress();
+-	LOG("x00td handoff: SMEM ver=%u wifi=%d (smmu-s1-bypass, GLINK irq bit %u)",
+-	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), GLINK_IRQ_BIT);
++	{
++		uint32_t d = 0;
++		(void)PE_parse_boot_argn("x00td_diag", &d, sizeof(d));
++		g_diag_on = (d != 0);
++	}
++	if (wifi_enabled()) {
++		x00td_wifi_net_init();
++	}
++	LOG("x00td handoff: SMEM ver=%u wifi=%d diag=%d (anoc2_smmu, GLINK irq bit %u)",
++	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), g_diag_on, GLINK_IRQ_BIT);
+ 	struct smem_part_hdr *part = smem_partition(0, 1);
+ 	if (part == NULL) {
+ 		LOG("x00td handoff: no SMEM apps<->modem partition");

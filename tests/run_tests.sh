@@ -1505,6 +1505,15 @@ python3 tools/check_patch.py "$P224" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:ce: [7] first RX'
 echo "ok   0224 maps WCN3990 SIDs 0x1a00/0x1a01 through anoc2_smmu"
 
+echo "== X00TD-WIFI-SETTINGS: en0/IO80211/Apple80211 + DIAG keepalive (0225) =="
+P225="xnu/patches/0225-x00td-wifi-settings-and-diag.patch"
+python3 tools/check_patch.py "$P225" -q \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:IFNET_SUBFAMILY_WIFI' \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:topaz_wlan_join_pmk' \
+	--added-contains 'iokit/Kernel/arm/HakiosWLAN.cpp:IO80211Controller' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:DIAG_CNTL/DIAG/DIAG_CMD'
+echo "ok   0225 wires en0/Apple80211/HakiosWLAN and gated DIAG keepalive"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
