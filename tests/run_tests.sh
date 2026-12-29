@@ -1496,6 +1496,15 @@ python3 tools/check_patch.py "$P223" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:ce: [6] first shadow write'
 echo "ok   0223 adds sync-flush CE and anoc2_smmu diagnostics"
 
+echo "== X00TD-WIFI-SMMU: anoc2_smmu identity mapping for WCN3990 (0224) =="
+P224="xnu/patches/0224-x00td-anoc2-smmu-identity.patch"
+python3 tools/check_patch.py "$P224" -q \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:0x016C0000ull' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:0x1A00' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smmu: anoc2 identity setup failed' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:ce: [7] first RX'
+echo "ok   0224 maps WCN3990 SIDs 0x1a00/0x1a01 through anoc2_smmu"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

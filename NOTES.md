@@ -4903,8 +4903,20 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       - Modem still hit `dog_hb.c:266:Task starvation: diag, ping: 4` at `t=13302 ms` (`10.66 s` window after `WLAN ON`).
     - Confirmed bisection: `rf_clk1_pin` + `bdwlan.bin` + `WLAN_CFG` + `WLAN_MODE mission` all pass cleanly; the `wifi=1` hang is inside `ce_start()` / `ce_send()` (`0x18800000+0x240000`, `0x18800000+0x32000`) or `anoc2_smmu@16c0000`.
     - Linux `ath10k` `hw.c`/`ce.c`/`snoc.c` verified: `ce0_base=0x240000`, `ce_rri_low=0x24c004`, `ce_rri_high=0x24c008`, shadow offsets `0x32000 + 4*ce`, `ce_count=12` all match `TopazModem.cpp`.
-- **Next / Unfinished (`0223`)**:
-  - Export `x00td_log_flush_now()` from `santoni_sdhci.c` (mirrored to `drivers/storage/santoni_sdhci.c`) and flush synchronously before each `ce_start()` / first `ce_shadow` step (`[1..6]`) in `TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`), plus read-only `wifi=2` (`anoc2_smmu@16c0000` dump) and `wifi=3` (`CE_PA` read-only probe) gates so one boot pinpoints the exact offending register (or completes passive scan!).
-  - Follow-up (`0224`): fix `CE`/`anoc2_smmu` (if needed) + `hakios.wlan.cpp` / `hakios.apple80211.c` / `en0` glue wired to `topaz_wlan_*` (already built in via `0126`/`0129`/`0130`) + handle `diag` starvation if it keeps crashing the modem.
+  - **Hardware test (`0223`, `2da9b19`, CI `52476972013` `success` on `macos-15-intel`) — ALL 12 CE RINGS OK, `anoc2_smmu@0x16c0000` FOUND!**
+    - **`x00tdwifi=5 wifi=1` (`dumps/xnu_boot46_ce_diag_full.txt`)**:
+      - `ce: [1] mapping CE_PA=18a40000 SHADOW_PA=18832000 (pool_used=303000)`
+      - `ce: host memory e0403000 + a5000`
+      - `ce: [2b] CE0 CTRL1=00000080, writing WRAP_RRI e0403000`
+      - `ce: [3] setting CTRL1_RRI_UPD on CE0..11` → `[4]` → `[5] posting RX buffers + DR_WR_IDX`
+      - **`t=2592 ms: ce: 12 rings programmed, rx posted`** (zero hang in `ce_start()`!)
+      - Stopped right after `rx posted` and before `ce: [6] first shadow write`.
+    - **`x00tdwifi=5 wifi=2` (`dumps/xnu_boot47_smmu_full.txt`) — REACHED LOCK SCREEN, SMOKING GUN FOUND**:
+      - `smmu: anoc2 sCR0=00200626 ID0=48017a06 ID1=40008015 GFSR=00000000 nsmr=6`
+      - **`CLIENTPD=0` (SMMU enabled!), `USFCFG=1` (fault on unmatched stream!), `GFRE=1`, `GFIE=1`, `SMS=1`, `EXIDS=0`, `6` SMRs, `21` CBs, `32` global pages, `4 KB` page size, and NO `SMR` matched `0x1a00`/`0x1a01`!**
+- **Next / Unfinished (`0224`)**:
+  - Point `SMMU_PA`/`WLAN_SID`/`WLAN_SID_MASK` at `anoc2_smmu@0x016C0000` (`0x40000`, SID `0x1A00`, mask `0x1`), dump all 6 `SMR`/`S2CR` slots with sync flushes, call `smmu_identity(0x1A00, 0x1, "WLAN")` before programming CE rings, and add `[7] first RX` + `ms==3000` + `scan done` sync flushes.
+  - Verify `HTC` → `WMI` → passive scan prints nearby SSIDs.
+  - Follow-up (`0225`): `DIAG_CNTL`/`DIAG` GLINK keepalive (prevent `dog_hb` `Task starvation: diag` at `t=13.2s`) + `hakios.wlan.cpp` / `hakios.apple80211.c` / `en0` glue wired to `topaz_wlan_*` (already in kernel via `0126`/`0129`/`0130`).
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

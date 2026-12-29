@@ -1,0 +1,102 @@
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -3672,10 +3672,17 @@
+  *  - WMI (TLV): SERVICE_READY -> INIT -> READY, then a passive scan (nothing is transmitted);
+  *    each BSS seen is logged once, its BSSID masked.
+  */
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++#define SMMU_PA             0x016C0000ull   /* anoc2_smmu */
++#define SMMU_SIZE           0x00040000u
++#define WLAN_SID            0x1A00          /* iommus: 0x1a00, 0x1a01 */
++#define WLAN_SID_MASK       0x1
++#else
+ #define SMMU_PA             0x0C600000ull
+ #define SMMU_SIZE           0x00080000u
+ #define WLAN_SID            0x1A0
+ #define WLAN_SID_MASK       0x1
++#endif
+ #define CB_CLONE_CBAR       0x0001f000u         /* S1_TRANS_S2_FAULT, S1_MEMATTR WB */
+ #define CB_CLONE_CBA2R      0x00000001u         /* VA64 */
+ #define CB_CLONE_SCTLR      0x000000e0u         /* CFCFG|CFIE|CFRE, M=0: no translation */
+@@ -3720,6 +3727,9 @@
+ 	for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+ 		smr = r32(s, 0x800 + 4 * i);
+ 		s2cr = r32(s, 0xC00 + 4 * i);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		LOG("smmu: slot[%u] SMR=%08x S2CR=%08x", i, smr, s2cr);
++#endif
+ 		if ((smr >> 31) != 0 && smmu_sid_match(smr, sid, mask)) {
+ 			slot = i;                           /* already there: reuse */
+ 		} else if ((smr >> 31) == 0 && slot == ~0u) {
+@@ -3739,6 +3749,10 @@
+ 		LOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
+ 		return false;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	LOG("smmu: programming CB%u SMR%u for sid=%x mask=%x (GFSR=%08x)", cb, slot, sid, mask, r32(s, 0x48));
++	x00td_log_flush_now();
++#endif
+ 	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+ 	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
+ 	w32(cbp, 0x20, 0);                          /* TTBR0 */
+@@ -3762,6 +3776,9 @@
+ 	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
+ 	LOG("smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
+ 	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	x00td_log_flush_now();
++#endif
+ 	return ok;
+ }
+ 
+@@ -3883,6 +3900,15 @@
+ 			return false;
+ 		}
+ 	}
++	static bool xw_smmu_done;
++	if (!xw_smmu_done) {
++		xw_smmu_done = true;
++		if (!smmu_identity(WLAN_SID, WLAN_SID_MASK, "WLAN")) {
++			LOG("smmu: anoc2 identity setup failed, skipping CE start");
++			x00td_log_flush_now();
++			return false;
++		}
++	}
+ 	LOG("ce: [1] mapping CE_PA=%llx SHADOW_PA=%llx (pool_used=%llx)", (unsigned long long)CE_PA, (unsigned long long)SHADOW_PA, (unsigned long long)pool_used);
+ 	x00td_log_flush_now();
+ #endif
+@@ -4014,6 +4040,14 @@
+ 			s->dst[slot].nbytes = 0;
+ 			s->dst_sw = (slot + 1) & (s->dst_n - 1);
+ 			s->rx++;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++			static bool rx_logged;
++			if (!rx_logged) {
++				rx_logged = true;
++				LOG("ce: [7] first RX CE%u len=%u", c, n);
++				x00td_log_flush_now();
++			}
++#endif
+ 			htc_rx(c, s->rx_buf + (slot % RX_POST) * RX_BUF_SIZE, n);
+ 			ce_post(c);
+ 			mb();
+@@ -4756,6 +4790,9 @@
+ 		scanning = false;
+ 		scans++;
+ 		LOG("t=%u ms: *** scan %u done (event %x): %u networks, %u beacons/probe responses, %u htt msdus ***", g_ms, scans, e[0], nbss, scan_frames, htt_msdus);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		x00td_log_flush_now();
++#endif
+ 		next_scan_ms = scans < 3 ? g_ms + 10000 : 0;
+ 		api_scans_done++;
+ 	}
+@@ -6312,6 +6349,9 @@
+ 		}
+ 		if (glink && (ms == 3000 || ms == 20000)) {
+ 			glink_summary();                /* early, before the iOS UI covers the console */
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++			x00td_log_flush_now();
++#endif
+ 		}
+ 		if (in == NULL) {
+ 			uint32_t sz = 0;
