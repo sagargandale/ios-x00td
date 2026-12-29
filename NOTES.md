@@ -4890,9 +4890,21 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       2. `qcom,no-msa-ready-indicator`: `SDM636` never sends `WLFW_MSA_READY_IND (0x2B)`; proceed directly to `w_start_bdf()` (`bdwlan.bin`) after `WLFW_CAP`.
       3. `ath10k/qmi.c:294-307`: final-segment `BDF_DOWNLOAD` CRC check may return `QMI_ERR_MALFORMED_MSG (1)` non-fatally.
       4. `clocks = <&rpmcc RPM_SMD_RF_CLK1_PIN>`: `clka` (`0x616b6c63`) id `4`, key `pccb` (`0x62636370`) = `1`.
-- **Next / Unfinished (`0222`)**:
-  - Apply the 3 `X00TD`-scoped `WLFW` quirks in `TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`) and add `rf_clk1_pin` RPM vote in `SweetBusy.cpp`.
-  - Verify `bdwlan.bin` → `CAL_REPORT` → `FW_READY` → `WLAN_CFG` → `WLAN_MODE mission` → `CE` → `HTC` → `WMI` → passive scan prints nearby SSIDs (and check whether `dog_hb` `Task starvation: diag` still fires at `t=13.34s` after `WLAN ON`).
-  - Note: `drivers/wifi/hakios/hakios.wlan.cpp` + `hakios.apple80211.c` already provide the hardware-independent `en0` / `IO80211Controller` / `wifid` glue for the follow-up Settings/Safari patch (`0223`) once `0222` gets `WCN3990` scanning cleanly.
+  - **Hardware test (`0222`, `6fd013d`, CI `52471514489` `success` on `macos-15-intel`) — `WLAN ON (mission mode)` AT `t=2642 ms`!!**:
+    - **`x00tdwifi=5 wifi=1` (`dumps/xnu_boot44_wifi5_scan_full.txt`)**: stopped flushing after the very first `SANTONILOG1` flush (`16,455 B` at `t=0.25 s`, before the `10 s` second flush timer), meaning the hang/fault hit inside `ce_start()` (`0x18800000`) or `rf_clk1_pin`.
+    - **`x00tdwifi=5 wifi=0` (`dumps/xnu_boot45_wifi5_log_full.txt`) — REACHED LOCK SCREEN + FULL `WLAN_MODE mission`!**:
+      - `RPM vote rf_clk1_pin (0x616b6c63:4) -> OK err=0`
+      - `wlfw: host_cap rejected (not fatal) err 94` (`QMI_ERR_NOT_SUPPORTED`, 8-bit quirk fixed `err 1`!)
+      - `wlfw: no-msa-ready-indicator quirk, starting BDF` → `image/bdwlan.bin, 19152 bytes`
+      - `wlfw: bdf final segment CRC warning err 1 (continuing)` → `board data sent in 4 segment(s)`
+      - `wlfw: cal_report ok err 0, waiting for FW_READY`
+      - `t=2594 ms: *** WLAN FIRMWARE READY ***` → `wlfw: wlan_cfg ok err 0`
+      - **`t=2642 ms: wlfw: wlan_mode mission ok err 0` → `*** WLAN ON (mission mode) ***`**!
+      - Modem still hit `dog_hb.c:266:Task starvation: diag, ping: 4` at `t=13302 ms` (`10.66 s` window after `WLAN ON`).
+    - Confirmed bisection: `rf_clk1_pin` + `bdwlan.bin` + `WLAN_CFG` + `WLAN_MODE mission` all pass cleanly; the `wifi=1` hang is inside `ce_start()` / `ce_send()` (`0x18800000+0x240000`, `0x18800000+0x32000`) or `anoc2_smmu@16c0000`.
+    - Linux `ath10k` `hw.c`/`ce.c`/`snoc.c` verified: `ce0_base=0x240000`, `ce_rri_low=0x24c004`, `ce_rri_high=0x24c008`, shadow offsets `0x32000 + 4*ce`, `ce_count=12` all match `TopazModem.cpp`.
+- **Next / Unfinished (`0223`)**:
+  - Export `x00td_log_flush_now()` from `santoni_sdhci.c` (mirrored to `drivers/storage/santoni_sdhci.c`) and flush synchronously before each `ce_start()` / first `ce_shadow` step (`[1..6]`) in `TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`), plus read-only `wifi=2` (`anoc2_smmu@16c0000` dump) and `wifi=3` (`CE_PA` read-only probe) gates so one boot pinpoints the exact offending register (or completes passive scan!).
+  - Follow-up (`0224`): fix `CE`/`anoc2_smmu` (if needed) + `hakios.wlan.cpp` / `hakios.apple80211.c` / `en0` glue wired to `topaz_wlan_*` (already built in via `0126`/`0129`/`0130`) + handle `diag` starvation if it keeps crashing the modem.
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

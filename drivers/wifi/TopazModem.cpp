@@ -182,6 +182,7 @@ extern "C" int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, ui
 extern "C" int x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
 extern "C" bool x00td_fat16_stat(const char *path, uint32_t *out_size);
 extern "C" bool x00td_fat16_read_range(const char *path, uint64_t off, void *dst, uint64_t len);
+extern "C" void x00td_log_flush_now(void);
 #define MODEM_READ_PART x00td_emmc_read_part
 #else
 #define MODEM_READ_PART sweet_ufs_read_part
@@ -3849,6 +3850,42 @@ ce_start(void)
 	if (ce_up) {
 		return true;
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	{
+		uint32_t wmode = 0;
+		(void)PE_parse_boot_argn("wifi", &wmode, sizeof(wmode));
+		if (wmode == 2) {
+			LOG("smmu: [0] reading anoc2_smmu@0x16c0000");
+			x00td_log_flush_now();
+			volatile uint8_t *an = (volatile uint8_t *)ml_io_map(0x016c0000ull, 0x40000);
+			if (an != NULL) {
+				uint32_t cr0 = r32(an, 0), id0 = r32(an, 0x20), id1 = r32(an, 0x24), gfsr = r32(an, 0x48);
+				uint32_t nsmr = id0 & 0xFF;
+				LOG("smmu: anoc2 sCR0=%08x ID0=%08x ID1=%08x GFSR=%08x nsmr=%u", cr0, id0, id1, gfsr, nsmr);
+				for (uint32_t i = 0; i < nsmr && i < 128; i++) {
+					uint32_t smr = r32(an, 0x800 + 4 * i), s2cr = r32(an, 0xC00 + 4 * i);
+					if ((smr >> 31) != 0 && (smmu_sid_match(smr, 0x1a00, 1) || (smr & 0x7f00) == 0x1a00)) {
+						LOG("smmu: anoc2 SMR[%u]=%08x S2CR[%u]=%08x", i, smr, i, s2cr);
+					}
+				}
+				x00td_log_flush_now();
+			}
+			return false;
+		}
+		if (wmode == 3) {
+			LOG("ce: [probe] wifi=3 mapping CE_PA read-only");
+			x00td_log_flush_now();
+			volatile uint8_t *cr = (volatile uint8_t *)ml_io_map(CE_PA, (CE_COUNT + 1) * 0x1000);
+			if (cr != NULL) {
+				LOG("ce: [probe] CE0 CTRL1=%08x RRI_LO=%08x RRI_HI=%08x", r32(cr, CTRL1), r32(cr, WRAP_RRI_LO), r32(cr, WRAP_RRI_HI));
+				x00td_log_flush_now();
+			}
+			return false;
+		}
+	}
+	LOG("ce: [1] mapping CE_PA=%llx SHADOW_PA=%llx (pool_used=%llx)", (unsigned long long)CE_PA, (unsigned long long)SHADOW_PA, (unsigned long long)pool_used);
+	x00td_log_flush_now();
+#endif
 	ce_regs = (volatile uint8_t *)ml_io_map(CE_PA, (CE_COUNT + 1) * 0x1000);
 	ce_shadow = (volatile uint8_t *)ml_io_map(SHADOW_PA, 0x1000);
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
@@ -3891,12 +3928,27 @@ ce_start(void)
 			off += ce_tx_slots(c) * ce_tx_sz(c);
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	LOG("ce: [2] probing CE0 CTRL1 before RRI write");
+	x00td_log_flush_now();
+	uint32_t c0_pre = ce_rd(0, CTRL1);
+	LOG("ce: [2b] CE0 CTRL1=%08x, writing WRAP_RRI %llx", c0_pre, (unsigned long long)ce_rri_pa);
+	x00td_log_flush_now();
+#endif
 	/* the CE writes its read indices to ce_rri[ce] (src [15:0], dst [31:16]) */
 	w32(ce_regs, WRAP_RRI_LO, (uint32_t)ce_rri_pa);
 	w32(ce_regs, WRAP_RRI_HI, (uint32_t)(ce_rri_pa >> 32) & ADDR_HI_MASK);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	LOG("ce: [3] setting CTRL1_RRI_UPD on CE0..%u", CE_COUNT - 1);
+	x00td_log_flush_now();
+#endif
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		ce_wr(c, CTRL1, ce_rd(c, CTRL1) | CTRL1_RRI_UPD);
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	LOG("ce: [4] programming src/dst ring regs");
+	x00td_log_flush_now();
+#endif
 	for (uint32_t c = 0; c < CE_COUNT; c++) {
 		struct ce_state *s = &ce[c];
 		if (s->src_n != 0) {                    /* ath10k_ce_init_src_ring */
@@ -3917,6 +3969,10 @@ ce_start(void)
 			ce_wr(c, DST_WM, s->dst_n);
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	LOG("ce: [5] posting RX buffers + DR_WR_IDX");
+	x00td_log_flush_now();
+#endif
 	for (uint32_t c = 0; c < CE_COUNT; c++) {   /* ath10k_snoc_rx_post */
 		if (!ce_host_rx(c)) {
 			continue;
@@ -3929,6 +3985,9 @@ ce_start(void)
 	}
 	ce_up = true;
 	LOG("t=%u ms: ce: %u rings programmed, rx posted", g_ms, CE_COUNT);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	x00td_log_flush_now();
+#endif
 	return true;
 }
 
@@ -3987,6 +4046,14 @@ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
 	s->src_wr = (slot + 1) & mask;
 	s->tx++;
 	mb();
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	static bool shadow_logged;
+	if (!shadow_logged) {
+		shadow_logged = true;
+		LOG("ce: [6] first shadow write CE%u -> %08x", c, s->src_wr);
+		x00td_log_flush_now();
+	}
+#endif
 	*(volatile uint32_t *)(ce_shadow + 4 * c) = s->src_wr;
 	mb();
 	return true;

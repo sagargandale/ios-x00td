@@ -1487,6 +1487,15 @@ python3 tools/check_patch.py "$P222" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:bdf final segment CRC warning'
 echo "ok   0222 enables SDM636 WLFW quirks and RF_CLK1_PIN vote"
 
+echo "== X00TD-WIFI-CE-DIAG: sync log flush + CE/anoc2 probes (0223) =="
+P223="xnu/patches/0223-x00td-ce-flush-diag.patch"
+python3 tools/check_patch.py "$P223" -q \
+	--added-contains 'bsd/dev/santoni_sdhci.c:x00td_log_flush_now' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:ce: [2] probing CE0 CTRL1' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smmu: [0] reading anoc2_smmu@0x16c0000' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:ce: [6] first shadow write'
+echo "ok   0223 adds sync-flush CE and anoc2_smmu diagnostics"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

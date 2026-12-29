@@ -5100,6 +5100,10 @@ santoni_sdhci_failure_text(void)
 
 static char santoni_log_ring[SANTONI_LOG_SIZE];
 static _Atomic uint64_t santoni_log_total;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static _Atomic uint64_t santoni_log_flushed;
+static int santoni_log_done_chan;
+#endif
 static int santoni_log_chan;
 
 /* Called for all console output from any context: never blocks */
@@ -5325,6 +5329,10 @@ santoni_log_thread(__unused void *arg, __unused wait_result_t wr)
 			    herr ? "failed" : "ok");
 		}
 		flushed = total;
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		os_atomic_store(&santoni_log_flushed, flushed, release);
+		wakeup(&santoni_log_done_chan);
+#endif
 	}
 }
 
@@ -5388,6 +5396,24 @@ santoni_sdhci_rootdev(dev_t *dev)
  * (modem, modemst1, modemst2, fsg, fsc). Shares the bounce buffer lock with
  * strategy() so reads never race rootfs VFS traffic.
  */
+void x00td_log_flush_now(void);
+
+void
+x00td_log_flush_now(void)
+{
+	if (!se.log_ok) {
+		return;
+	}
+	uint64_t target = os_atomic_load(&santoni_log_total, acquire);
+	for (int i = 0; i < 20; i++) {
+		if (os_atomic_load(&santoni_log_flushed, acquire) >= target) {
+			return;
+		}
+		wakeup(&santoni_log_chan);
+		(void)tsleep(&santoni_log_done_chan, PZERO, "santonilogw", hz / 10);
+	}
+}
+
 int
 x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len)
 {
