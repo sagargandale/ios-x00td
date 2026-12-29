@@ -4818,6 +4818,17 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - **Real Battery (`SweetBattery::pollX00TD`)**: reads `0x4009` (`MSOC`, `0..255 -> 0..100%`), `0x41a0` (`VBATT`, `* 122070 / 1e6 mV`), `0x41a2` (`IBATT`, signed `* 488281 / 1e6 mA`), `0x1310`/`0x1006` (`SMB2` USB/charging), `maxCap = 4884 mAh`.
     - **Persistent RTC (`x00td_rtc_sync`)**: reads `0x6048..0x604b` twice until stable and calls `clock_set_calendar_microtime(raw + sweetrtc_off, 0)` (default `sweetrtc_off=1796661362`; `sweetrtc=0` disables).
 - **Wallpaper note (iOS 16)**: `exec PosterBoard` runs in `boot27`/`boot36`, but iOS 16 `PosterBoard` relies on Metal/GPU rendering (`HakiOS redwood` only works with Adreno/Mesa/Metal); CPU-only `X00TD` has only a dummy `IOAcceleratorES`.
+  - **Hardware test (2026-12-29, CI `52288595074` `success` on `macos-15-intel`, `b80fc06`)**:
+    - `shim-boot-0217-all.img`: **Power button (`KPDPWR_N`) now WORKS on hardware** (alongside Volume Up `GPIO 44` and Volume Down `GPIO 43` — all 3 physical buttons working!).
+    - Known follow-up (deferred per user): device sleep isn't working yet (`sweetfb_stayon=1` keeps panel on) and Power button doesn't always lock consistently. (Battery % and RTC clock values not yet confirmed from user/logs.)
+- **Implemented (`0218`, pending CI & device test)**:
+  - `xnu/patches/0218-x00td-wifi-readonly-survey.patch` (`iokit/Kernel/arm/SweetBusy.cpp`): opt-in read-only survey gated by `x00tdwifi=N` (`0` = off default):
+    - `x00tdwifi=1`: reads `SMEM` (`0x86000000`, `$TOC`/`$PRT`, checks `ITEM_SMP2P_IN=435` cold vs warm), `RPM-SMD` msg RAM (`0x00778000`), `TCSR` mutex 3 (`0x01f43000`), `wlan_msa_mem` (`0x85700000`), and pure query TrustZone `PIL_IS_SUPPORTED(1,4,10,12,13)`. Zero writes, zero resets, zero firmware loads.
+    - `x00tdwifi=2`: also reads `MSS` `qdsp6_base` (`0x04080000`) and `rmb_base` (`0x04180000`).
+    - `x00tdwifi=3`: also reads `ICNSS` `membase` (`0x18800000`).
+  - Verified from `D:\x00td-stock-087\vendor.simg` (read-only `debugfs`): `/etc/wifi/WCNSS_qcom_cfg.ini` and `/firmware/wlan/` present; `modem` firmware (`modem.mdt/.bNN`, `mba.mbn`, `wlanmdsp.mbn`, `bdwlan*`) resides on the phone's `modem` partition.
+  - Verified from `dumps/dt_base.tar`: `qcom,icnss@18800000` has `qcom,smmu-s1-bypass`; `WCN3990` rails are `pm660_l5` (`0.8 V`), `pm660_l9_pin_ctrl` (`1.8 V`), `pm660_l6_pin_ctrl` (`1.3 V`), and `pm660_l19_pin_ctrl` (`3.3 V`) via `qcom,rpm-smd`.
 - **Next / Unfinished**:
-  - Build/test `0217` with `sweetkeys=1 sweetkeys_spmi=1 sweetbattery=1 sweetrtc=1`.
+  - Test `0218` with `x00tdwifi=1 sweetlog=1` (and check `0217` battery % / RTC lines in the same log!).
+  - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), real PM660 battery (`qpnp,fg`), Wi-Fi (`wcn3990`), audio/sensors.

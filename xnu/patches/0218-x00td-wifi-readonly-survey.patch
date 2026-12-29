@@ -1,0 +1,241 @@
+--- a/iokit/Kernel/arm/SweetBusy.cpp
++++ b/iokit/Kernel/arm/SweetBusy.cpp
+@@ -38,10 +38,238 @@
+ 	thread_terminate(current_thread());
+ }
+ 
++
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++#include <IOKit/IOMemoryDescriptor.h>
++#include <machine/machine_routines.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * X00TD (SDM636 / WCN3990) read-only Wi-Fi / MPSS bring-up survey.
++ * Gated by boot-arg x00tdwifi=N (0 = off, default):
++ *   1: SMEM ($TOC/$PRT, cold vs warm modem SMP2P), RPM-SMD msg RAM, TCSR mutex
++ *      read, wlan_msa_mem first words, and read-only TZ PIL_IS_SUPPORTED() SMC
++ *      queries (zero memory passed, zero writes, zero resets).
++ *   2: also read MSS qdsp6_base (0x04080000) and rmb_base (0x04180000).
++ *   3: also read ICNSS membase (0x18800000).
++ */
++#define XW_SMEM_PA          0x86000000ull
++#define XW_SMEM_SIZE        0x00200000u
++#define XW_WLAN_MSA_PA      0x85700000ull
++#define XW_RPM_MSGRAM_PA    0x00778000ull
++#define XW_TCSR_MUTEX_PA    0x01f40000ull
++#define XW_MSS_QDSP6_PA     0x04080000ull
++#define XW_MSS_RMB_PA       0x04180000ull
++#define XW_ICNSS_PA         0x18800000ull
++
++#define XW_ITEM_SMP2P_IN    435u
++#define XW_SMEM_GLOBAL      0xfffeu
++#define XW_SCM_PIL_SUPP     0x42000207u     /* SMC64/32 fast call: svc=2, cmd=7 */
++
++struct xw_smem_pt {
++	uint8_t  magic[4];
++	uint32_t version, num_entries, rsvd[5];
++} __attribute__((packed));
++
++struct xw_smem_pt_entry {
++	uint32_t offset, size, flags;
++	uint16_t host0, host1;
++	uint32_t cacheline, rsvd[7];
++} __attribute__((packed));
++
++struct xw_smem_part_hdr {
++	uint8_t  magic[4];
++	uint16_t host0, host1;
++	uint32_t size, free_uncached, free_cached, rsvd[3];
++} __attribute__((packed));
++
++struct xw_smem_priv_entry {
++	uint16_t canary, item;
++	uint32_t size;
++	uint16_t pad_data, pad_hdr;
++	uint32_t rsvd;
++} __attribute__((packed));
++
++static uint32_t x00td_wifi_step;
++
++static uint64_t
++xw_scm_query(uint32_t fn, uint64_t arg0, uint64_t *res1)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = 1;
++	register uint64_t x2 __asm__("x2") = arg0;
++	register uint64_t x3 __asm__("x3") = 0;
++	register uint64_t x4 __asm__("x4") = 0;
++	register uint64_t x5 __asm__("x5") = 0;
++	register uint64_t x6 __asm__("x6") = 0;
++	register uint64_t x7 __asm__("x7") = 0;
++	__asm__ volatile ("smc #0"
++	    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3),
++	      "+r"(x4), "+r"(x5), "+r"(x6), "+r"(x7)
++	    :
++	    : "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++	      "x16", "x17", "memory");
++	if (res1 != NULL) {
++		*res1 = x1;
++	}
++	return x0;
++}
++
++static bool
++xw_smem_has_item(const uint8_t *part_base, uint16_t want)
++{
++	const struct xw_smem_part_hdr *p = (const struct xw_smem_part_hdr *)part_base;
++	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0 ||
++	    p->size > XW_SMEM_SIZE || p->free_uncached > p->size) {
++		return false;
++	}
++	const uint8_t *e = part_base + sizeof(*p);
++	const uint8_t *end = part_base + p->free_uncached;
++	while (e + sizeof(struct xw_smem_priv_entry) <= end) {
++		const struct xw_smem_priv_entry *h = (const struct xw_smem_priv_entry *)e;
++		if (h->canary != 0xa5a5u || h->size > p->size) {
++			return false;
++		}
++		if (h->item == want) {
++			return true;
++		}
++		e += sizeof(*h) + h->size;
++	}
++	return false;
++}
++
++static void
++x00td_wifi_survey_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(5000);
++	IOLog("X00TD WIFI: read-only survey step=%u\n", x00td_wifi_step);
++
++	/* 1a. SMEM (2 MiB WC) */
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(
++	    XW_SMEM_PA, XW_SMEM_SIZE, kIODirectionInOut);
++	IOMemoryMap *smap = md ? md->map(kIOMapWriteCombineCache) : NULL;
++	if (md) {
++		md->release();
++	}
++	if (smap != NULL) {
++		const uint8_t *smem = (const uint8_t *)smap->getVirtualAddress();
++		uint32_t ver = *(const volatile uint32_t *)(smem + 64 + 7 * 4) >> 16;
++		const struct xw_smem_pt *pt = (const struct xw_smem_pt *)(smem + XW_SMEM_SIZE - 0x1000);
++		bool toc_ok = (memcmp(pt->magic, "$TOC", 4) == 0 && pt->num_entries <= 64);
++		IOLog("X00TD WIFI: SMEM ver=%u toc=%d (%c%c%c%c) entries=%u\n",
++		    ver, toc_ok,
++		    pt->magic[0] >= 32 && pt->magic[0] < 127 ? pt->magic[0] : '?',
++		    pt->magic[1] >= 32 && pt->magic[1] < 127 ? pt->magic[1] : '?',
++		    pt->magic[2] >= 32 && pt->magic[2] < 127 ? pt->magic[2] : '?',
++		    pt->magic[3] >= 32 && pt->magic[3] < 127 ? pt->magic[3] : '?',
++		    toc_ok ? pt->num_entries : 0);
++		if (toc_ok) {
++			const struct xw_smem_pt_entry *ent = (const struct xw_smem_pt_entry *)(pt + 1);
++			bool modem_part = false, modem_warm = false;
++			for (uint32_t i = 0; i < pt->num_entries; i++) {
++				if (ent[i].offset == 0 || ent[i].size == 0 || ent[i].offset >= XW_SMEM_SIZE) {
++					continue;
++				}
++				if ((ent[i].host0 == 0 && ent[i].host1 == 1) ||
++				    (ent[i].host0 == 1 && ent[i].host1 == 0)) {
++					modem_part = true;
++					modem_warm = xw_smem_has_item(smem + ent[i].offset, XW_ITEM_SMP2P_IN);
++					IOLog("X00TD WIFI: SMEM apps<->modem off=%#x size=%#x smp2p_in=%d\n",
++					    ent[i].offset, ent[i].size, modem_warm);
++				} else if (ent[i].host0 == XW_SMEM_GLOBAL && ent[i].host1 == XW_SMEM_GLOBAL) {
++					IOLog("X00TD WIFI: SMEM global off=%#x size=%#x\n",
++					    ent[i].offset, ent[i].size);
++				}
++			}
++			IOLog("X00TD WIFI: modem_part=%d modem_state=%s\n",
++			    modem_part, modem_warm ? "WARM" : "COLD");
++		}
++		smap->release();
++	} else {
++		IOLog("X00TD WIFI: SMEM map failed\n");
++	}
++
++	/* 1b. RPM-SMD msg RAM & TCSR mutex 3 (read-only) */
++	vm_offset_t rpm = ml_io_map(XW_RPM_MSGRAM_PA, 0x1000);
++	if (rpm) {
++		const volatile uint32_t *r = (const volatile uint32_t *)rpm;
++		IOLog("X00TD WIFI: RPM-SMD[0..3]= %#x %#x %#x %#x\n", r[0], r[1], r[2], r[3]);
++	}
++	vm_offset_t tcsr = ml_io_map(XW_TCSR_MUTEX_PA, 0x4000);
++	if (tcsr) {
++		IOLog("X00TD WIFI: TCSR mutex3=%#x\n", *(const volatile uint32_t *)(tcsr + 0x3000));
++	}
++
++	/* 1c. wlan_msa_mem first 4 words */
++	IOMemoryDescriptor *mmd = IOMemoryDescriptor::withPhysicalAddress(
++	    XW_WLAN_MSA_PA, 0x1000, kIODirectionInOut);
++	IOMemoryMap *mmap = mmd ? mmd->map(kIOMapWriteCombineCache) : NULL;
++	if (mmd) {
++		mmd->release();
++	}
++	if (mmap != NULL) {
++		const volatile uint32_t *w = (const volatile uint32_t *)mmap->getVirtualAddress();
++		IOLog("X00TD WIFI: MSA[0..3]= %#x %#x %#x %#x\n", w[0], w[1], w[2], w[3]);
++		mmap->release();
++	}
++
++	/* 1d. Pure read-only TZ PIL_IS_SUPPORTED queries (zero memory passed) */
++	static const uint64_t pas_ids[] = { 1, 4, 10, 12, 13 };
++	for (unsigned i = 0; i < sizeof(pas_ids) / sizeof(pas_ids[0]); i++) {
++		uint64_t res = 0;
++		uint64_t ret = xw_scm_query(XW_SCM_PIL_SUPP, pas_ids[i], &res);
++		IOLog("X00TD WIFI: TZ PIL_IS_SUPPORTED(%llu) -> ret=%#llx res=%#llx\n",
++		    (unsigned long long)pas_ids[i],
++		    (unsigned long long)ret, (unsigned long long)res);
++	}
++
++	/* Opt-in step 2: MSS registers (may fault if MSS clocks are gated) */
++	if (x00td_wifi_step >= 2) {
++		vm_offset_t q6 = ml_io_map(XW_MSS_QDSP6_PA, 0x1000);
++		vm_offset_t rmb = ml_io_map(XW_MSS_RMB_PA, 0x1000);
++		if (q6 && rmb) {
++			const volatile uint32_t *qp = (const volatile uint32_t *)q6;
++			const volatile uint32_t *rp = (const volatile uint32_t *)rmb;
++			IOLog("X00TD WIFI: MSS qdsp6[0,4,10]=%#x %#x %#x rmb[0,4,10]=%#x %#x %#x\n",
++			    qp[0], qp[1], qp[4], rp[0], rp[1], rp[4]);
++		}
++	}
++
++	/* Opt-in step 3: ICNSS registers (may fault if WCN3990 rails/clocks are off) */
++	if (x00td_wifi_step >= 3) {
++		vm_offset_t ic = ml_io_map(XW_ICNSS_PA, 0x1000);
++		if (ic) {
++			const volatile uint32_t *ip = (const volatile uint32_t *)ic;
++			IOLog("X00TD WIFI: ICNSS[0,4]=%#x %#x\n", ip[0], ip[1]);
++		}
++	}
++
++	IOLog("X00TD WIFI: survey done\n");
++	thread_terminate(current_thread());
++}
++
++static void
++x00td_wifi_survey_init(void)
++{
++	thread_t thread;
++	if (!PE_parse_boot_argn("x00tdwifi", &x00td_wifi_step, sizeof(x00td_wifi_step)) ||
++	    x00td_wifi_step == 0) {
++		return;
++	}
++	if (kernel_thread_start(x00td_wifi_survey_thread, NULL, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++}
++#endif
++
+ extern "C" void
+ sweet_busy_init(void)
+ {
+ 	thread_t thread;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	x00td_wifi_survey_init();
++#endif
+ 	if (!PE_parse_boot_argn("sweetbusy", &sweet_busy_secs, sizeof(sweet_busy_secs)) || sweet_busy_secs == 0) {
+ 		return;
+ 	}

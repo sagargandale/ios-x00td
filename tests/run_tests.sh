@@ -1438,6 +1438,15 @@ python3 tools/check_patch.py "$P217" -q \
 	--added-contains 'iokit/Kernel/arm/SweetBattery.cpp:const unsigned maxCap = 4884u;'
 echo "ok   0217 scans all 512 SPMI v3 APIDs for PON, FG gen3 battery, SMB2, and RTC"
 
+echo "== X00TD-WIFI-SURVEY: read-only SMEM/RPM-SMD/TCSR/MSA/TZ survey (0218) =="
+P218="xnu/patches/0218-x00td-wifi-readonly-survey.patch"
+python3 tools/check_patch.py "$P218" -q \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:x00td_wifi_survey_init' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:PE_parse_boot_argn("x00tdwifi"' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:XW_SMEM_PA' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:XW_SCM_PIL_SUPP'
+echo "ok   0218 ships read-only X00TD Wi-Fi/MPSS survey gated by x00tdwifi=N"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
