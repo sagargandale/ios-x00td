@@ -1514,6 +1514,16 @@ python3 tools/check_patch.py "$P225" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:DIAG_CNTL/DIAG/DIAG_CMD'
 echo "ok   0225 wires en0/Apple80211/HakiosWLAN and gated DIAG keepalive"
 
+echo "== X00TD-ANOC2-SMMU: boot-arg selectable anoc2_smmu bypass/CB/sCR0 modes (0226) =="
+P226="xnu/patches/0226-x00td-anoc2-smmu-modes.patch"
+python3 tools/check_patch.py "$P226" -q \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:aggre2_noc' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:SMMU_S2CR_BYPASS' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:SMMU_CBAR_BYPASS' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:bypass_quirk' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smmu_log_gfsr'
+echo "ok   0226 adds multi-mode anoc2_smmu setup, per-write tracing, and aggre2_noc"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

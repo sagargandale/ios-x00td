@@ -4914,9 +4914,22 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - **`x00tdwifi=5 wifi=2` (`dumps/xnu_boot47_smmu_full.txt`) — REACHED LOCK SCREEN, SMOKING GUN FOUND**:
       - `smmu: anoc2 sCR0=00200626 ID0=48017a06 ID1=40008015 GFSR=00000000 nsmr=6`
       - **`CLIENTPD=0` (SMMU enabled!), `USFCFG=1` (fault on unmatched stream!), `GFRE=1`, `GFIE=1`, `SMS=1`, `EXIDS=0`, `6` SMRs, `21` CBs, `32` global pages, `4 KB` page size, and NO `SMR` matched `0x1a00`/`0x1a01`!**
-- **Next / Unfinished (`0224`)**:
-  - Point `SMMU_PA`/`WLAN_SID`/`WLAN_SID_MASK` at `anoc2_smmu@0x016C0000` (`0x40000`, SID `0x1A00`, mask `0x1`), dump all 6 `SMR`/`S2CR` slots with sync flushes, call `smmu_identity(0x1A00, 0x1, "WLAN")` before programming CE rings, and add `[7] first RX` + `ms==3000` + `scan done` sync flushes.
-  - Verify `HTC` → `WMI` → passive scan prints nearby SSIDs.
-  - Follow-up (`0225`): pre-built and pushed in parallel (`en0` + `IFNET_SUBFAMILY_WIFI` + iOS 16.5 `Apple80211` ioctl stack in `bsd/dev/x00td_wifi_net.c`, `IO80211Controller`/`HakiosWLAN` in `iokit/Kernel/arm/HakiosWLAN.cpp`, `x00td_wifi_net_init()` hook gated by `wifi=1`, plus gated `x00td_diag=1` GLINK `DIAG_CNTL`/`DIAG`/`DIAG_CMD` opener/drainer).
+  - **Hardware test (`0224`, `fee4598`, cancelled by `0225` push; `0225`, `c31a63c`, CI `52488941261` `success` on `macos-15-intel`)**:
+    - `0225` includes all of `0224` plus `bsd/dev/x00td_wifi_net.c` (`en0`/`IFNET_SUBFAMILY_WIFI`/iOS 16.5 `Apple80211`), `iokit/Kernel/arm/HakiosWLAN.cpp` (`IO80211Controller`), and gated `x00td_diag=1` (`DIAG_CNTL`/`DIAG`/`DIAG_CMD`).
+    - **`wifi=1 x00td_diag=1` (`dumps/xnu_boot48_0225_full.txt`, `wpos=0xbcb3`)**:
+      - `x00td-wifi: ready hook registered`
+      - `DIAG_CNTL` (`lcid 2`), `DIAG` (`lcid 3`), `DIAG_CMD` (`lcid 4`) all got `OPEN_ACK` at `t=99 ms`.
+      - `WLAN ON (mission mode)` at `t=2624 ms`.
+      - `smmu: sCR0 00200626 ID0 48017a06 ID1 40008015: 6 SMRs, 21 CBs, page 1000 x32`
+      - `smmu: slot[0..5] SMR=00000000 S2CR=000200ff` (all 6 empty, `TYPE=2` fault).
+      - **Froze immediately after** `smmu: programming CB4 SMR0 for sid=1a00 mask=1 (GFSR=00000000)` (inside `CB4` / `GR1` / `S2CR0` / `SMR0` / `sTLBGSYNC`).
+    - **Upstream reference (`arm-smmu-qcom.c` + `dt_base.tar` + `clk-smd-rpm.c`)**:
+      - `qcom,sdm630-smmu-v2` caps `anoc2_smmu` (`ncb=21`) to `7` CBs (`bypass_cbndx=6`, not `CB4`).
+      - `qcom,icnss@18800000` sets `qcom,smmu-s1-bypass`; `qcom_smmu_cfg_probe()` probes `S2CR_TYPE_BYPASS` (`0x000100FF`) first and only falls back to minimal `CB6` (`SCTLR=0`, `CBAR=0x00010000`) if firmware turns `BYPASS` into `FAULT`.
+      - `arm,smmu-anoc2@16c0000` references `smmu_aggr2_noc_clk` (`<&rpmcc 89>` = `RPM_SMD_AGGR2_NOC_CLK`, `"aggr"` id `2`, key `"Enab"=1`).
+- **Next / Current (`0226`)**:
+  - Single-build multi-mode `anoc2_smmu` patch (`x00td_smmu=1..6`, `x00td_smmu_cb=N`, `x00td_smmu_sync=N`, optional `x00td_aggr2=1`) with per-write `x00td_log_flush_now()` tracing and `GFSR/GFSYNR0/GFSYNR1/GFAR` logging on `ce_pre`/`ce_post`/`t=3s`.
+  - Default `x00td_smmu=1`: probe `S2CR_TYPE_BYPASS` (`0x000100FF`) first, falling back to minimal `CB6` (`SCTLR=0`, `CBAR=0x10000`). Pre-pack boot images for modes `1` (+ `aggr2`), `2` (`CB6` direct), `3` (`sCR0 CLIENTPD=1`), `4` (`sCR0 USFCFG=0`), `5` (full `CB4` write trace), `6` (read-only `CB6`/`GR1` probe), and `off`.
+  - Verify `ce: [6]`/`[6b]`/`[7] first RX`, `HTC`, `WMI`, passive scan, `en0` in Settings → Wi-Fi, and whether `x00td_diag=1` prevents `dog_hb` starvation past `t=13.3 s`.
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

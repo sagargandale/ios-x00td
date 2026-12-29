@@ -3806,6 +3806,65 @@ smmu_sid_match(uint32_t smr, uint32_t sid, uint32_t mask)
 	return ((id ^ sid) & ~(m | mask) & 0x7FFF) == 0;
 }
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define SMMU_S2CR_BYPASS    0x000100FFu         /* TYPE=1 BYPASS, CBNDX=0xff */
+#define SMMU_CBAR_BYPASS    0x00010000u         /* CBAR_TYPE_S1_TRANS_S2_BYPASS */
+static volatile uint8_t *g_smmu_regs;
+
+static void
+smmu_log_gfsr(volatile uint8_t *s, const char *tag)
+{
+	if (s == NULL) {
+		return;
+	}
+	uint32_t gfsr = r32(s, 0x48), syn0 = r32(s, 0x50), syn1 = r32(s, 0x54);
+	uint64_t gfar = (uint64_t)r32(s, 0x40) | ((uint64_t)r32(s, 0x44) << 32);
+	LOG("smmu[%s]: GFSR=%08x SYN0=%08x SYN1=%08x GFAR=%llx", tag, gfsr, syn0, syn1, (unsigned long long)gfar);
+}
+
+static void
+smmu_w32_traced(volatile uint8_t *b, uint32_t off, uint32_t val, const char *label)
+{
+	LOG("smmu: wr %s (+%x) = %08x", label, off, val);
+	x00td_log_flush_now();
+	w32(b, off, val);
+}
+
+static void
+smmu_tlb_sync(volatile uint8_t *s)
+{
+	smmu_w32_traced(s, 0x70, 0, "sTLBGSYNC");
+	for (uint32_t n = 0; n < 100000 && (r32(s, 0x74) & 1) != 0; n++) {
+		IODelay(1);
+	}
+	LOG("smmu: sTLBGSTATUS=%08x", r32(s, 0x74));
+	x00td_log_flush_now();
+}
+
+static bool
+smmu_program_cb_minimal(volatile uint8_t *s, uint32_t psize, uint32_t npage, uint32_t slot, uint32_t cb,
+    uint32_t sid, uint32_t mask, bool do_sync, const char *name)
+{
+	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+	smmu_w32_traced(cbp, 0x0, 0, "CB.SCTLR");
+	smmu_w32_traced(gr1, 0x000 + 4 * cb, SMMU_CBAR_BYPASS, "GR1.CBAR");
+	smmu_w32_traced(s, 0xC00 + 4 * slot, cb, "S2CR");
+	smmu_w32_traced(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid, "SMR");
+	if (do_sync) {
+		smmu_tlb_sync(s);
+	}
+	uint32_t smr = r32(s, 0x800 + 4 * slot);
+	uint32_t s2cr = r32(s, 0xC00 + 4 * slot);
+	uint32_t sctlr = r32(cbp, 0x0);
+	uint32_t cbar = r32(gr1, 0x000 + 4 * cb);
+	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
+	LOG("smmu: %s CB%u-min SMR%u: SMR=%08x S2CR=%08x CBAR=%08x SCTLR=%08x -> %s",
+	    name, cb, slot, smr, s2cr, cbar, sctlr, ok ? "OK" : "NOT as written");
+	x00td_log_flush_now();
+	return ok;
+}
+#endif
+
 static bool
 smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 {
@@ -3814,6 +3873,9 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 		LOG("smmu: map failed");
 		return false;
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	g_smmu_regs = s;
+#endif
 	uint32_t cr0 = r32(s, 0x0), id0 = r32(s, 0x20), id1 = r32(s, 0x24);
 	uint32_t nsmr = id0 & 0xFF, ncb = id1 & 0xFF;
 	uint32_t psize = (id1 & (1u << 31)) ? 0x10000 : 0x1000, npage = 1u << (((id1 >> 28) & 7) + 1);
@@ -3842,14 +3904,103 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 			break;
 		}
 	}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	/*
+	 * Mainline arm-smmu-qcom.c (qcom,sdm630-smmu-v2): A2NOC caps CBs to 7
+	 * (bypass_cbndx=6), first probes S2CR_TYPE_BYPASS directly, and if the
+	 * firmware turns BYPASS into FAULT, programs CB6 SCTLR=0 + CBAR=0x10000.
+	 */
+	uint32_t smode = 1, cb_arg = 6, sync_arg = 0;
+	(void)PE_parse_boot_argn("x00td_smmu", &smode, sizeof(smode));
+	(void)PE_parse_boot_argn("x00td_smmu_cb", &cb_arg, sizeof(cb_arg));
+	(void)PE_parse_boot_argn("x00td_smmu_sync", &sync_arg, sizeof(sync_arg));
+	bool do_sync = (sync_arg != 0);
+	if (cb_arg < ncb && (uint64_t)(npage + cb_arg + 1) * psize <= SMMU_SIZE) {
+		cb = cb_arg;
+	}
+	smmu_log_gfsr(s, "init");
+	LOG("smmu: mode=%u slot=%u cb=%u sync=%d sid=%x mask=%x", smode, slot, cb, do_sync, sid, mask);
+	x00td_log_flush_now();
+	if (smode == 3 || smode == 4) {
+		uint32_t next = (smode == 3) ? ((cr0 & ~(1u << 10)) | 1u) : (cr0 & ~(1u << 10));
+		smmu_w32_traced(s, 0x0, next, (smode == 3) ? "sCR0(CLIENTPD+USFCFG0)" : "sCR0(USFCFG0)");
+		uint32_t after = r32(s, 0x0);
+		bool ok = (smode == 3) ? (((after & 1u) != 0) || ((after & (1u << 10)) == 0)) : ((after & (1u << 10)) == 0);
+		LOG("smmu: sCR0 %08x -> %08x (%s)", cr0, after, ok ? "OK" : "NOT as written");
+		x00td_log_flush_now();
+		return ok;
+	}
+	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
+		LOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
+		x00td_log_flush_now();
+		return false;
+	}
+	if (smode == 6) {
+		volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+		LOG("smmu: ro GR1.CBAR[%u]", cb); x00td_log_flush_now();
+		uint32_t cbar = r32(gr1, 0x000 + 4 * cb);
+		LOG("smmu: ro GR1.CBAR[%u]=%08x, reading CBA2R", cb, cbar); x00td_log_flush_now();
+		uint32_t cba2r = r32(gr1, 0x800 + 4 * cb);
+		LOG("smmu: ro GR1.CBA2R[%u]=%08x, reading CB%u.SCTLR", cb, cba2r, cb); x00td_log_flush_now();
+		uint32_t sctlr = r32(cbp, 0x0);
+		LOG("smmu: ro CB%u.SCTLR=%08x, reading FSR", cb, sctlr); x00td_log_flush_now();
+		uint32_t fsr = r32(cbp, 0x58);
+		LOG("smmu: ro CB%u.FSR=%08x (done)", cb, fsr); x00td_log_flush_now();
+		return false;
+	}
+	if (smode == 1) {
+		smmu_w32_traced(s, 0xC00 + 4 * slot, SMMU_S2CR_BYPASS, "S2CR(BYPASS)");
+		s2cr = r32(s, 0xC00 + 4 * slot);
+		LOG("smmu: S2CR[%u] bypass readback=%08x", slot, s2cr);
+		x00td_log_flush_now();
+		if (((s2cr >> 16) & 3) == 1) {
+			smmu_w32_traced(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid, "SMR");
+			if (do_sync) {
+				smmu_tlb_sync(s);
+			}
+			smr = r32(s, 0x800 + 4 * slot);
+			s2cr = r32(s, 0xC00 + 4 * slot);
+			bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 1;
+			LOG("smmu: %s S2CR BYPASS SMR%u: SMR=%08x S2CR=%08x -> %s", name, slot, smr, s2cr, ok ? "OK" : "NOT as written");
+			x00td_log_flush_now();
+			return ok;
+		}
+		LOG("smmu: bypass_quirk (S2CR=%08x), falling back to CB%u minimal", s2cr, cb);
+		x00td_log_flush_now();
+		return smmu_program_cb_minimal(s, psize, npage, slot, cb, sid, mask, do_sync, name);
+	}
+	if (smode == 2) {
+		return smmu_program_cb_minimal(s, psize, npage, slot, cb, sid, mask, do_sync, name);
+	}
+	/* smode == 5 (or 0): full identity setup with per-write flush trace */
+	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
+	smmu_w32_traced(cbp, 0x58, 0xFFFFFFFF, "CB.FSR");
+	smmu_w32_traced(cbp, 0x20, 0, "CB.TTBR0L");
+	smmu_w32_traced(cbp, 0x24, 0, "CB.TTBR0H");
+	smmu_w32_traced(cbp, 0x30, 0, "CB.TCR");
+	smmu_w32_traced(cbp, 0x10, 0, "CB.TCR2");
+	smmu_w32_traced(cbp, 0x38, 0, "CB.MAIR0");
+	smmu_w32_traced(cbp, 0x3C, 0, "CB.MAIR1");
+	smmu_w32_traced(gr1, 0x800 + 4 * cb, CB_CLONE_CBA2R, "GR1.CBA2R");
+	smmu_w32_traced(gr1, 0x000 + 4 * cb, CB_CLONE_CBAR, "GR1.CBAR");
+	smmu_w32_traced(cbp, 0x0, CB_CLONE_SCTLR, "CB.SCTLR");
+	smmu_w32_traced(s, 0xC00 + 4 * slot, cb, "S2CR");
+	smmu_w32_traced(s, 0x800 + 4 * slot, (1u << 31) | (mask << 16) | sid, "SMR");
+	if (do_sync) {
+		smmu_tlb_sync(s);
+	}
+	smr = r32(s, 0x800 + 4 * slot);
+	s2cr = r32(s, 0xC00 + 4 * slot);
+	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
+	LOG("smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
+	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
+	x00td_log_flush_now();
+	return ok;
+#else
 	if (slot == ~0u || cb == ~0u || (uint64_t)(npage + cb + 1) * psize > SMMU_SIZE) {
 		LOG("smmu: no free SMR/CB (slot %u cb %u)", slot, cb);
 		return false;
 	}
-#if defined(ARM64_BOARD_CONFIG_X00TD)
-	LOG("smmu: programming CB%u SMR%u for sid=%x mask=%x (GFSR=%08x)", cb, slot, sid, mask, r32(s, 0x48));
-	x00td_log_flush_now();
-#endif
 	volatile uint8_t *gr1 = s + psize, *cbp = s + (uint64_t)npage * psize + (uint64_t)cb * psize;
 	w32(cbp, 0x58, 0xFFFFFFFF);                 /* FSR: clear */
 	w32(cbp, 0x20, 0);                          /* TTBR0 */
@@ -3873,10 +4024,8 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 	bool ok = (smr >> 31) != 0 && smmu_sid_match(smr, sid, mask) && ((s2cr >> 16) & 3) == 0 && (s2cr & 0x3F) == cb;
 	LOG("smmu: %s identity (sid %x mask %x) CB%u SMR%u: SMR %08x S2CR %08x SCTLR %08x -> %s", name, sid, mask, cb,
 	    slot, smr, s2cr, r32(cbp, 0x0), ok ? "OK" : "NOT as written");
-#if defined(ARM64_BOARD_CONFIG_X00TD)
-	x00td_log_flush_now();
-#endif
 	return ok;
+#endif
 }
 
 /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
@@ -4181,12 +4330,23 @@ ce_send(uint32_t c, const void *data, uint32_t len, uint32_t transfer_id)
 	static bool shadow_logged;
 	if (!shadow_logged) {
 		shadow_logged = true;
+		smmu_log_gfsr(g_smmu_regs, "ce_pre");
 		LOG("ce: [6] first shadow write CE%u -> %08x", c, s->src_wr);
 		x00td_log_flush_now();
 	}
 #endif
 	*(volatile uint32_t *)(ce_shadow + 4 * c) = s->src_wr;
 	mb();
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+	static bool shadow_post_logged;
+	if (!shadow_post_logged) {
+		shadow_post_logged = true;
+		IODelay(100);
+		smmu_log_gfsr(g_smmu_regs, "ce_post");
+		LOG("ce: [6b] first shadow write done");
+		x00td_log_flush_now();
+	}
+#endif
 	return true;
 }
 
@@ -6447,6 +6607,7 @@ modem_watch(struct smem_part_hdr *part, unsigned seconds)
 		if (glink && (ms == 3000 || ms == 20000)) {
 			glink_summary();                /* early, before the iOS UI covers the console */
 #if defined(ARM64_BOARD_CONFIG_X00TD)
+			smmu_log_gfsr(g_smmu_regs, ms == 3000 ? "t3s" : "t20s");
 			x00td_log_flush_now();
 #endif
 		}
