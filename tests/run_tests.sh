@@ -1458,6 +1458,17 @@ python3 tools/check_patch.py "$P219" -q \
 	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:if (!xw_modem_cold)'
 echo "ok   0219 ships staged X00TD Wi-Fi/MPSS bring-up gated by x00tdwifi=2,3,4"
 
+echo "== X00TD-WIFI-WLFW: fix RMB wait and wire TopazModem handoff (0220) =="
+P220="xnu/patches/0220-x00td-wifi-mpss-and-wlfw.patch"
+python3 tools/check_patch.py "$P220" -q \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:xw_rmb_wait' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:x00td_fat16_read_range' \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:x00td_modem_handoff()' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:MODEM_POOL_BASE     0xE0100000ull' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:GLINK_IRQ_BIT       15' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:x00td_modem_handoff_thread'
+echo "ok   0220 fixes RMB wait and wires TopazModem WCN3990 handoff (x00tdwifi=5)"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

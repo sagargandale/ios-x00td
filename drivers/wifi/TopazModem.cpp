@@ -44,6 +44,17 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define MDT_RELOCATABLE     (1u << 27)
 
 /* middle DDR bank, RAM the kernel does not manage; below 0xF0000000 for TZ/the modem */
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define MODEM_POOL_BASE     0xE0100000ull       /* +1 MB clear of SweetBusy scratch pool */
+#define MODEM_POOL_SIZE     0x01000000ull
+#define SMEM_PA             0x86000000ull
+#define SMEM_SIZE           0x00200000u
+#define SMEM_GLOBAL_HOST    0xFFFE
+#define TCSR_MUTEX_PA       0x01F40000ull       /* qcom,ipc-spinlock@1f40000 */
+#define SMEM_HWLOCK         3
+#define HWLOCK_APPS_ID      1
+#define APCS_PA             0x17911000ull
+#else
 #define MODEM_POOL_BASE     0xE0000000ull
 #define MODEM_POOL_SIZE     0x01000000ull       /* 16 MB: metadata, SCM args, rmtfs, CE rings, WMI memory */
 
@@ -54,6 +65,7 @@ extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 #define SMEM_HWLOCK         3
 #define HWLOCK_APPS_ID      1
 #define APCS_PA             0x0F111000ull
+#endif
 #define APCS_IPC            8                   /* apcs_glb mailbox */
 #define MPSS_SMP2P_BIT      14
 
@@ -166,6 +178,14 @@ scm(uint32_t fn, uint64_t arginfo, uint64_t a, uint64_t b, uint64_t c, uint64_t 
  * whether the phone's partition is that image.
  */
 extern "C" int sweet_ufs_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+extern "C" int x00td_emmc_read_part(const char *want, uint64_t off, void *dst, uint64_t len);
+extern "C" bool x00td_fat16_stat(const char *path, uint32_t *out_size);
+extern "C" bool x00td_fat16_read_range(const char *path, uint64_t off, void *dst, uint64_t len);
+#define MODEM_READ_PART x00td_emmc_read_part
+#else
+#define MODEM_READ_PART sweet_ufs_read_part
+#endif
 
 static char fw_part[32] = "modem_a";
 static const struct { const char *name; uint32_t off, size, crc; } fw_files[] = {
@@ -428,7 +448,11 @@ extern "C" void read_random(void *buffer, unsigned int numBytes);
 #define SMEM_GLINK_FIFO_TX  479
 #define SMEM_GLINK_FIFO_RX  480
 #define GLINK_TX_SIZE       0x4000u
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define GLINK_IRQ_BIT       15
+#else
 #define GLINK_IRQ_BIT       12
+#endif
 #define GLINK_FEATURES      1                   /* INTENT_REUSE */
 
 #define CMD_VERSION         0
@@ -2342,6 +2366,43 @@ static const struct { const char *path; uint32_t size; uint16_t ext, next; } fw_
 	{ "image/wlanmdsp.mbn", 0x3a39c0, 656, 1 },
 };
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static struct { char path[128]; uint32_t size; } xw_fa[32];
+static unsigned xw_fa_n;
+
+static int
+fw_all_find(const char *path)
+{
+	uint32_t sz = 0;
+	for (unsigned i = 0; i < xw_fa_n; i++) {
+		if (strcmp(xw_fa[i].path, path) == 0) {
+			return (int)i;
+		}
+	}
+	if (!x00td_fat16_stat(path, &sz) || xw_fa_n >= 32) {
+		return -1;
+	}
+	unsigned i = xw_fa_n++;
+	strlcpy(xw_fa[i].path, path, sizeof(xw_fa[i].path));
+	xw_fa[i].size = sz;
+	return (int)i;
+}
+
+static uint32_t
+fw_all_size(int i)
+{
+	return (i >= 0 && (unsigned)i < xw_fa_n) ? xw_fa[i].size : 0;
+}
+
+static bool
+fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
+{
+	if (i < 0 || (unsigned)i >= xw_fa_n) {
+		return false;
+	}
+	return x00td_fat16_read_range(xw_fa[i].path, off, dst, n);
+}
+#else
 static int
 fw_all_find(const char *path)
 {
@@ -2351,6 +2412,12 @@ fw_all_find(const char *path)
 		}
 	}
 	return -1;
+}
+
+static uint32_t
+fw_all_size(int i)
+{
+	return fw_all[i].size;
 }
 
 /* read n bytes at off of file i from modem_a (extent by extent) */
@@ -2371,6 +2438,7 @@ fw_all_read(int i, uint64_t off, void *dst, uint64_t n)
 	}
 	return done == n;
 }
+#endif
 
 /* QMI */
 struct qmsg { uint8_t b[512]; uint32_t n; };
@@ -2765,7 +2833,7 @@ tftp_request(uint32_t node, uint32_t port, const uint8_t *d, uint32_t len)
 			tftp_close(s);
 			return;
 		}
-		s->size = fw_all[s->fi].size;
+		s->size = fw_all_size(s->fi);
 		LOG("t=%u ms: tftp RRQ %s seek %u rsize %u blk %u w %u (%llu B)", g_ms, path, s->seek, s->rsize, s->blk, s->wsize, s->size);
 	}
 	if (!opts) {
@@ -2946,7 +3014,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
 		}
 		if (i < 4) {
 			uint8_t probe[16];
-			ok = sweet_ufs_read_part(rmtfs_parts[i].part, 0, probe, sizeof(probe)) == 0;
+			ok = MODEM_READ_PART(rmtfs_parts[i].part, 0, probe, sizeof(probe)) == 0;
 		} else {
 			ok = false;
 		}
@@ -2977,7 +3045,7 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
 			if (write) {
 				rmtfs_writes++;                 /* never written to the phone's EFS */
 			} else {
-				ok = sweet_ufs_read_part(rmtfs_parts[caller - 1].part, (uint64_t)e[0] * 512,
+				ok = MODEM_READ_PART(rmtfs_parts[caller - 1].part, (uint64_t)e[0] * 512,
 				    rmtfs_va + (e[1] - rmtfs_pa), bytes) == 0;
 				rmtfs_reads++;
 			}
@@ -2994,8 +3062,13 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
 			if (rmtfs_va == NULL) {
 				rmtfs_pa = 0;
 			} else {
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+				static const uint32_t v[] = { VMID_HLOS, VMID_MSS_MSA };
+				(void)scm_assign(rmtfs_pa, RMTFS_BUF_SIZE, v, 2);
+#else
 				static const uint32_t v[] = { VMID_HLOS, VMID_MSS_MSA, VMID_NAV };
 				(void)scm_assign(rmtfs_pa, RMTFS_BUF_SIZE, v, 3);
+#endif
 			}
 		}
 		LOG("t=%u ms: rmtfs: alloc for caller %u -> %llx", g_ms, caller, rmtfs_pa);
@@ -3043,7 +3116,11 @@ rmtfs_rx(uint32_t node, uint32_t port, uint16_t txn, uint16_t msg, const uint8_t
 #define WLFW_MSA_INFO       0x2D
 #define WLFW_MSA_READY      0x2E
 #define WLFW_HOST_CAP       0x34
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define WLFW_MSA_BASE       0x85700000u         /* DTB wlan_msa_mem@85700000 */
+#else
 #define WLFW_MSA_BASE       0x51900000u         /* DTB wlan_msa_region, inside "PIL Reserved" */
+#endif
 #define WLFW_MSA_SIZE       0x00100000u
 #define WLFW_CLIENT_ID      0x4b4e454c          /* ath10k ATH10K_QMI_CLIENT_ID */
 #define WLFW_SEG            6144                /* QMI_WLFW_MAX_DATA_SIZE_V01 */
@@ -3192,7 +3269,7 @@ w_start_bdf(void)
 		LOG("wlfw: no board data file");
 		return;
 	}
-	w_bdf_len = fw_all[w_bdf_fi].size;
+	w_bdf_len = fw_all_size(w_bdf_fi);
 	w_bdf_off = 0;
 	w_bdf_seg = 0;
 	LOG("t=%u ms: wlfw: board data %s, %u bytes", g_ms, name, w_bdf_len);
@@ -3551,9 +3628,15 @@ smmu_identity(uint32_t sid, uint32_t mask, const char *name)
 
 /* ---------------- copy engines (ath10k ce.c, WCN3990: 64-bit descriptors, shadow regs, RRI in DDR) */
 
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+#define CE_PA               (0x18800000ull + 0x240000)
+#define CE_COUNT            12
+#define SHADOW_PA           (0x18800000ull + 0x32000)
+#else
 #define CE_PA               (0x0C800000ull + 0x240000)
 #define CE_COUNT            12
 #define SHADOW_PA           (0x0C800000ull + 0x32000)
+#endif
 #define SR_BASE_LO          0x00
 #define SR_BASE_HI          0x04
 #define SR_SIZE             0x08
@@ -6279,6 +6362,50 @@ topaz_modem_thread(void *arg __unused, wait_result_t wr __unused)
 	/* keep the mappings: the modem uses SMEM from now on */
 	thread_terminate(current_thread());
 }
+
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+static void
+x00td_modem_handoff_thread(void *arg __unused, wait_result_t wr __unused)
+{
+	IOMemoryMap *smem_map = map_phys(SMEM_PA, SMEM_SIZE, true);
+	IOMemoryMap *pool_map = map_phys(MODEM_POOL_BASE, MODEM_POOL_SIZE, true);
+	apcs = (volatile uint8_t *)ml_io_map(APCS_PA, 0x1000);
+	tcsr_mutex = (volatile uint8_t *)ml_io_map(TCSR_MUTEX_PA, 0x4000);
+	if (smem_map == NULL || pool_map == NULL || apcs == NULL || tcsr_mutex == NULL) {
+		LOG("x00td handoff: mappings failed");
+		thread_terminate(current_thread());
+		return;
+	}
+	smem = (uint8_t *)smem_map->getVirtualAddress();
+	pool = (uint8_t *)pool_map->getVirtualAddress();
+	LOG("x00td handoff: SMEM ver=%u wifi=%d (smmu-s1-bypass, GLINK irq bit %u)",
+	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), GLINK_IRQ_BIT);
+	struct smem_part_hdr *part = smem_partition(0, 1);
+	if (part == NULL) {
+		LOG("x00td handoff: no SMEM apps<->modem partition");
+		thread_terminate(current_thread());
+		return;
+	}
+	modem_watch(part, 0);
+	thread_terminate(current_thread());
+}
+
+extern "C" void
+x00td_modem_handoff(void)
+{
+	static bool started;
+	thread_t thread;
+	if (started) {
+		return;
+	}
+	started = true;
+	if (kernel_thread_start(x00td_modem_handoff_thread, NULL, &thread) == KERN_SUCCESS) {
+		thread_deallocate(thread);
+	}
+}
+#else
+extern "C" void x00td_modem_handoff(void) {}
+#endif
 
 extern "C" void
 topaz_modem_init(void)

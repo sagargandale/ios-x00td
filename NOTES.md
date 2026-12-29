@@ -4848,6 +4848,23 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       - DT doorbells: `SMP2P` `0x4000` (bit 14), `GLINK` `0x8000` (bit 15 — differs from Topaz bit 12) at `0x17911008`.
 - **Next / Unfinished**:
   - Test `0218-wifi2-log` (`x00tdwifi=2 sweetlog=1`) to check if MSS `qdsp6_base`/`rmb_base` are readable without enabling GCC clocks first.
-  - Design `0219`: `SDM636` `pil-q6v55-mss` self-auth boot + `FAT16` read-only `modem` reader + `RPM-SMD` regulator vote research + adapt `TopazModem.cpp` addresses/doorbells (`GLINK` bit 15, `SMEM=0x86000000`, `TCSR=0x01f40000`, `APCS=0x17911000`, `CE` at `0x18800000`).
-  - Later: power-button lock reliability + real panel sleep.
+  - **Hardware test `0218-wifi2-log` (2026-12-29)**: panicked right at `t=5s` (`cpu_start() cpu: 3` / `panic_trace`), confirming MSS registers are clock-gated until GCC MSS clocks are enabled.
+- **Implemented (`0219`, `b4d92c9`, CI `52452760766` `success` on `macos-15-intel`)**:
+  - Added read-only `x00td_emmc_read_part()` in `santoni_sdhci.c` (mirrored to `drivers/storage/santoni_sdhci.c`) and staged `x00tdwifi=2,3,4` in `SweetBusy.cpp`.
+  - **`x00tdwifi=2` (`dumps/xnu_boot38_wifi2_full.txt`) — PASSED**:
+    - `RPM TOC`: `ap2r` (`0x200`, `0x6f8`), `r2ap` (`0x900`, `0x6f8`), clean (`head=tail=0`).
+    - `FAT16` reader: mounted cleanly (`bps=512 spc=32 rsvd=1 rootent=512 spf=28 data=0xb200`), resolved `mba.mbn` (`238256 B`), `modem.mdt` (`8412 B`, ELF `30 phdrs`, `0x8ac00000..0x92200000`), `wlanmdsp.mbn` (`3857836 B`), `bdwlan.bin` (`19152 B`).
+    - All 6 `GCC MSS` branch clocks `ok=1` (`GPLL0=0x11`, `MSS_RESTART=0`).
+    - `MSS` & `RMB` read cleanly (no fault): `rst=0x7 gfmux=0x100 pwr=0x700000 mem=0 xo=0x80000000 bhs=0`, `RMB img=0 pbl=0 cmd=0 sts=0`.
+    - Live battery tracking confirmed: `20% -> 21% -> 22%` (`3776..3788 mV`).
+  - **`x00tdwifi=3` (`dumps/xnu_boot39_wifi3_full.txt`) — PASSED**:
+    - `RPM GLINK VERSION_ACK v=1 feat=0`, `OPEN_ACK lcid=1`.
+    - `xo`, `qdss`, `pm660_l5`, `pm660_l6`, `pm660_l9`, `pm660_l19`: **all `OK err=0`**.
+  - **`x00tdwifi=4` (`dumps/xnu_boot40_wifi4_full.txt`) — `MBA` BOOTED ON FIRST TRY**:
+    - `mba.mbn loaded 238256/238256 B`, `SCM assign 0x8ac00000+0x7e00000 -> ret=0 res=0`, `SCM assign 0x94800000+0x200000 -> ret=0 res=0`.
+    - **`RMB_PBL_STATUS=0x1` (`PBL_SUCCESS`)**, **`RMB_MBA_STATUS=0x2` (`XPU_UNLOCKED_SCRIBBLED`)**!
+    - `meta auth status=2`: trivial 1-line poll bug in `0219` (loop exited on `st != 0` instead of `st == want || st < 0`, seeing stale `2` from MBA boot).
+- **Next / Unfinished (`0220`)**:
+  - Fix `xw_rmb_wait(rmb, want, ms)` in `SweetBusy.cpp` (`st == 0 || (st > 0 && st != want)`), export cached `x00td_fat16_stat`/`x00td_fat16_read_range`, and wire `X00TD` overrides into `TopazModem.cpp` (`x00td_modem_handoff()`, `x00tdwifi=5`, optional `wifi=1` for `CE`+`HTC`+`WMI` passive scan).
+  - Later: `IO80211` / `ifnet` integration, power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.
