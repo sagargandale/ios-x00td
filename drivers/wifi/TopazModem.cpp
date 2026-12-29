@@ -3542,7 +3542,12 @@ wlfw_rx(const uint8_t *d, uint32_t len)
 		}
 		LOG("t=%u ms: wlfw: ind_register %s err %u, fw_status %llx", g_ms, ok ? "ok" : "FAILED", err, st);
 		if (wm_new(&m, WLFW_HOST_CAP)) {
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+			/* sdm630.dtsi: qcom,snoc-host-cap-8bit-quirk (u8 TLV 0x10) */
+			wm_u8(&m, 0x10, 0);
+#else
 			wm_u32(&m, 0x10, 0);                /* daemon_support = 0 */
+#endif
 			wm_send(&m);
 			w_step = "host_cap sent";
 		}
@@ -3588,12 +3593,29 @@ wlfw_rx(const uint8_t *d, uint32_t len)
 		}
 		w_cap_done = true;
 		w_step = "waiting MSA_READY ind";
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		/* sdm630.dtsi: qcom,no-msa-ready-indicator (ath10k qmi.c) */
+		if (!w_msa_ind) {
+			w_msa_ind = true;
+			LOG("wlfw: no-msa-ready-indicator quirk, starting BDF");
+		}
+#endif
 		w_start_bdf();
 		break;
 	case WLFW_BDF_DOWNLOAD:
 		if (!ok) {
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+			/* ath10k qmi.c: end=1 CRC check may return QMI_ERR_MALFORMED_MSG (1) */
+			if (err == 1 && w_bdf_off >= w_bdf_len) {
+				LOG("wlfw: bdf final segment CRC warning err %u (continuing)", err);
+			} else {
+				LOG("wlfw: bdf segment %u FAILED err %u", w_bdf_seg - 1, err);
+				break;
+			}
+#else
 			LOG("wlfw: bdf segment %u FAILED err %u", w_bdf_seg - 1, err);
 			break;
+#endif
 		}
 		if (w_bdf_off < w_bdf_len) {
 			w_bdf_segment();

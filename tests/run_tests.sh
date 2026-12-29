@@ -1478,6 +1478,15 @@ python3 tools/check_patch.py "$P221" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:FATAL apps<->modem'
 echo "ok   0221 walks cached SMEM heap and logs GLINK/crash diagnostics"
 
+echo "== X00TD-WIFI-QUIRKS: sdm630/sdm636 WLFW quirks + rf_clk1_pin (0222) =="
+P222="xnu/patches/0222-x00td-wlfw-sdm636-quirks.patch"
+python3 tools/check_patch.py "$P222" -q \
+	--added-contains 'iokit/Kernel/arm/SweetBusy.cpp:rf_clk1_pin' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:qcom,snoc-host-cap-8bit-quirk' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:no-msa-ready-indicator' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:bdf final segment CRC warning'
+echo "ok   0222 enables SDM636 WLFW quirks and RF_CLK1_PIN vote"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

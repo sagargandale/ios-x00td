@@ -4873,8 +4873,26 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       - `TopazModem: t=115 ms: slave-kernel 00000006 READY HANDOVER` → `modem is up (MODEM READY)`!
       - `glink: desc made by the modem, our TX FIFO 16384 bytes` — **but `smem_get(part, 480)` (`modem RX FIFO`) returned `NULL`**, `rx 0 msgs, tx 1`, and modem hit `00000007 FATAL` at `t=33265 ms` (`reason: (none)` in global).
       - Root cause candidate: `SDM636` `glink_smem_native_xprt` allocates `FIFO_1 (480)` with `SMEM_ITEM_CACHED_FLAG` (cached heap growing downward from `p->size` to `p->free_cached`), which `TopazModem.cpp`'s `smem_get()` did not walk!
-- **Next / Unfinished (`0221`)**:
-  - Walk the `SMEM` cached heap in `smem_get()` (matching Linux `qcom_smem_get_private()`), dump `apps<->modem` + `global` items & `g_desc[0..7]` on start and `FATAL`, and check `ITEM_MSS_CRASH=421` in both partitions.
-  - Note: `drivers/wifi/hakios/hakios.wlan.cpp` + `hakios.apple80211.c` already provide the hardware-independent `en0` / `IO80211Controller` / `wifid` glue for the follow-up Settings/Safari patch once `0221` gets `WCN3990` scanning cleanly.
+  - **Hardware test (`0221`, `2476a41`, CI `52466140863` `success` on `macos-15-intel`) — `GLINK` + `QRTR` + `WLFW 0x45` ALL CAME UP IN `0.9 s`!**:
+    - **`x00tdwifi=5 wifi=1` (`dumps/xnu_boot43_wifi5_scan_full.txt`)**:
+      - `SMEM dump apps<->modem`: `cac[0] item=480 sz=0x4000 ph=16 pd=0` — **cached-heap hypothesis 100% confirmed!**
+      - `t=112 ms`: `modem RX FIFO, 16384 bytes`, `glink VERSION 1 features 7`, `VERSION_ACK 1 features 1`.
+      - `t=114–115 ms`: `IPCRTR open both ways`, `qrtr v1 HELLO from node 0`, `40 services` enumerated.
+      - `t=116–122 ms`: `rmtfs` opened `modemst1/modemst2/fsg/fsc`, allocated `e0100000` (`SCM assign ret=0 res=0`).
+      - `t=560–563 ms`: `tftp RRQ image/wlanmdsp.mbn` (`3857836 B`) sent completely.
+      - `t=857 ms`: **`*** WLFW service 0x45 up: inst 1 node 0 port 4c ***`**
+      - `t=858 ms`: `wlfw: ind_register ok err 0, fw_status 0`; `wlfw: host_cap rejected (not fatal) err 1`; `wlfw: msa_info ok err 0` (`85700000+4000` & `85704000+fc000`, `SCM assign ret=0 res=0`); `wlfw: msa_ready ok err 0`.
+      - `t=901 ms`: `wlfw: cap ok err 0 (try 1)`: `chip_id 140 family 4002`, `board_id ff`, `fw_version 101102a9 built 2019-07-02 21:41`, `WLAN.HL.1.0.1.c2-00681-QCAHLSWMTPLZ-1`.
+      - Sat at **`WLFW: waiting MSA_READY ind`** until `t=13340 ms`, then modem hit `00000007 FATAL`:
+        `modem crash reason: dog_hb.c:266:Task starvation: diag, ping: 4` (no `diag-router` / `DIAG` consumer yet; ~12.4 s window after `cap ok`).
+    - **Root causes verified against upstream mainline Linux `arch/arm64/boot/dts/qcom/sdm630.dtsi` (`wifi@18800000`) + `ath10k/qmi.c` + `qmi_wlfw_v01.c` + `clk-smd-rpm.c`**:
+      1. `qcom,snoc-host-cap-8bit-quirk`: `SDM636`/`WLAN.HL.1.0.1` expects 1-byte `wm_u8(&m, 0x10, 0)` in `WLFW_HOST_CAP` (`wlfw_host_cap_8bit_req_msg_v01_ei`), not 4-byte `wm_u32`.
+      2. `qcom,no-msa-ready-indicator`: `SDM636` never sends `WLFW_MSA_READY_IND (0x2B)`; proceed directly to `w_start_bdf()` (`bdwlan.bin`) after `WLFW_CAP`.
+      3. `ath10k/qmi.c:294-307`: final-segment `BDF_DOWNLOAD` CRC check may return `QMI_ERR_MALFORMED_MSG (1)` non-fatally.
+      4. `clocks = <&rpmcc RPM_SMD_RF_CLK1_PIN>`: `clka` (`0x616b6c63`) id `4`, key `pccb` (`0x62636370`) = `1`.
+- **Next / Unfinished (`0222`)**:
+  - Apply the 3 `X00TD`-scoped `WLFW` quirks in `TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`) and add `rf_clk1_pin` RPM vote in `SweetBusy.cpp`.
+  - Verify `bdwlan.bin` → `CAL_REPORT` → `FW_READY` → `WLAN_CFG` → `WLAN_MODE mission` → `CE` → `HTC` → `WMI` → passive scan prints nearby SSIDs (and check whether `dog_hb` `Task starvation: diag` still fires at `t=13.34s` after `WLAN ON`).
+  - Note: `drivers/wifi/hakios/hakios.wlan.cpp` + `hakios.apple80211.c` already provide the hardware-independent `en0` / `IO80211Controller` / `wifid` glue for the follow-up Settings/Safari patch (`0223`) once `0222` gets `WCN3990` scanning cleanly.
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.
