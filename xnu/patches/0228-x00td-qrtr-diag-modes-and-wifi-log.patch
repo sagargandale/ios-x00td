@@ -1,0 +1,484 @@
+--- a/bsd/dev/x00td_wifi_net.c
++++ b/bsd/dev/x00td_wifi_net.c
+@@ -550,6 +550,10 @@
+ 		}
+ 		g_want_join = true;
+ 		lck_mtx_unlock(&w_lck);
++		printf("x00td-wifi: join req cipher=%u keylen=%u ssidlen=%u any_bssid=%d\n",
++		    a->key_cipher, a->key_length, a->ssid_length,
++		    (a->bssid[0] | a->bssid[1] | a->bssid[2] |
++		     a->bssid[3] | a->bssid[4] | a->bssid[5]) == 0);
+ 		memset_s(a, sizeof(*a), 0, sizeof(*a));
+ 		kfree_data(a, sizeof(*a));
+ 		wakeup(&w_worker_chan);
+@@ -672,7 +676,8 @@
+ 		struct apple80211req *req = (struct apple80211req *)data;
+ 		bool is_set = (cmd == SIOCSA80211);
+ 		int err = is_set ? a80211_set(req) : a80211_get(req);
+-		if (said++ < 400) {
++		bool always = is_set && (req->req_type == 19 || req->req_type == 20 || req->req_type == 22);
++		if (always || said++ < 400) {
+ 			char who[32] = "?";
+ 			proc_selfname(who, sizeof(who));
+ 			printf("x00td-wifi: %s %s %d val=%d len=%u -> %d\n",
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -596,10 +596,24 @@
+ static uint32_t g_rx_len, g_features = GLINK_FEATURES, g_rcid, g_next_intent = 1;
+ static bool g_remote_open, g_open_sent, g_open_acked, g_intents_sent, g_intent_req_sent;
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-static const char *const k_diag_names[3] = { "DIAG_CNTL", "DIAG", "DIAG_CMD" };
+-static bool g_diag_on, g_diag_sent, g_diag_acked[3], g_diag_remote[3], g_diag_intents[3];
+-static uint32_t g_diag_rcid[3], g_diag_ev_logs;
+-static bool g_diag_sigs[3];
++#define DIAG_GLINK_CHANS    5
++static const char *const k_diag_names[DIAG_GLINK_CHANS] = {
++	"DIAG_CNTL", "DIAG", "DIAG_CMD", "DIAG_2", "DIAG_2_CMD"
++};
++/* 0=off, 1=QRTR 0x1001, 2=QRTR+disabled masks, 3=GLINK+intent, 4=GLINK+sig, 5=QRTR+GLINK open */
++static uint32_t g_diag_mode;
++static bool g_diag_sent, g_diag_acked[DIAG_GLINK_CHANS], g_diag_remote[DIAG_GLINK_CHANS], g_diag_intents[DIAG_GLINK_CHANS];
++static uint32_t g_diag_rcid[DIAG_GLINK_CHANS], g_diag_ev_logs;
++static bool g_diag_sigs[DIAG_GLINK_CHANS];
++static uint32_t g_diag_cmd_node, g_diag_cmd_port;
++static uint32_t g_diag_cntl_node, g_diag_cntl_port;
++static uint32_t g_diag_cntl_rx, g_diag_data_rx, g_diag_dci_rx, g_diag_cmd_rx, g_diag_tx, g_diag_glink_rx;
++static uint32_t g_diag_features, g_diag_next_id = 1;
++static char g_diag_id_names[8][32];
++static uint32_t g_diag_id_vals[8];
++static unsigned g_diag_id_count;
++static inline bool diag_qrtr_on(void) { return g_diag_mode == 1 || g_diag_mode == 2 || g_diag_mode == 5; }
++static inline bool diag_glink_open_on(void) { return g_diag_mode == 3 || g_diag_mode == 4 || g_diag_mode == 5; }
+ #endif
+ static struct { uint32_t id, size; bool used; } g_ri[256];
+ static unsigned g_ri_count;
+@@ -865,6 +879,7 @@
+ 	case 0x03: return "nas";
+ 	case 0x0B: return "uim";
+ 	case 0x1A: return "wda";
++	case 0x1001: return "diag";
+ 	default:   return "";
+ 	}
+ }
+@@ -911,6 +926,14 @@
+ 		if (c->a == QMI_SVC_WLFW) {
+ 			LOG("t=%u ms: *** WLFW service 0x45 up: inst %x node %u port %x ***", g_ms, c->b, c->c, c->d);
+ 			wlfw_arrive(c->c, c->d);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		} else if (c->a == 0x1001u) {
++			LOG("t=%u ms: *** DIAG service 0x1001 up: inst %x node %u port %x ***", g_ms, c->b, c->c, c->d);
++			if ((c->b & 0xffu) == 1u && (c->b >> 8) == 0u) {
++				g_diag_cmd_node = c->c;
++				g_diag_cmd_port = c->d;
++			}
++#endif
+ 		} else if (c->a != 0) {
+ 			LOG("t=%u ms: service %x:%x port %x %s", g_ms, c->a, c->b, c->d, svc_name(c->a));
+ 		}
+@@ -929,6 +952,12 @@
+ 		q_resumes++;
+ 		break;
+ 	default:
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (g_diag_mode != 0 && g_diag_ev_logs < 48) {
++			g_diag_ev_logs++;
++			LOG("t=%u ms: qrtr ctrl type=%u from %u:%x dst=%x sz=%u", g_ms, type, src_node, src_port, dst_port, size);
++		}
++#endif
+ 		break;
+ 	}
+ }
+@@ -981,7 +1010,7 @@
+ 			}
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-		for (unsigned k = 0; g_diag_on && k < 3; k++) {
++		for (unsigned k = 0; g_diag_mode != 0 && k < DIAG_GLINK_CHANS; k++) {
+ 			if (strcmp(name, k_diag_names[k]) == 0) {
+ 				g_diag_rcid[k] = m.p1;
+ 				g_diag_remote[k] = true;
+@@ -1001,19 +1030,21 @@
+ 			g_open_acked = true;
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
++		if (g_diag_mode != 0 && m.p1 >= 2 && m.p1 < 2 + DIAG_GLINK_CHANS) {
+ 			unsigned k = (unsigned)(m.p1 - 2);
+ 			g_diag_acked[k] = true;
+-			if (!g_diag_intents[k]) {
++			if (g_diag_mode == 3 && !g_diag_intents[k]) {
+ 				diag_adv_intents(k, 4, OUR_INTENT_SIZE);
+ 				g_diag_intents[k] = true;
+-			}
+-			if (!g_diag_sigs[k]) {
++				LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u -> 4 intents only", g_ms, k_diag_names[k], m.p1);
++			} else if (g_diag_mode == 4 && !g_diag_sigs[k]) {
+ 				/* qcom_glink_native.c: NATIVE_DSR_SIG (BIT 31) | NATIVE_CTS_SIG (BIT 30) */
+ 				send_cmd(CMD_SIGNALS, m.p1, 0xC0000000u);
+ 				g_diag_sigs[k] = true;
+-			}
+-			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u -> 4 intents + DTR/RTS", g_ms, k_diag_names[k], m.p1);
++				LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u -> DTR/RTS only", g_ms, k_diag_names[k], m.p1);
++			} else {
++				LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u (waiting remote OPEN)", g_ms, k_diag_names[k], m.p1);
++			}
+ 		}
+ #endif
+ 		break;
+@@ -1040,7 +1071,7 @@
+ 				g_ri_count++;
+ 			}
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-			if (g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
++			if (g_diag_mode != 0 && m.p1 != g_rcid && g_diag_ev_logs < 48) {
+ 				g_diag_ev_logs++;
+ 				LOG("t=%u ms: glink INTENT ch=%u id=%u sz=%u", g_ms, m.p1, pair[1], pair[0]);
+ 			}
+@@ -1066,8 +1097,8 @@
+ 	case CMD_RX_INTENT_REQ:
+ 		rx_advance(8);
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
+-			if (g_diag_ev_logs < 24) {
++		if (g_diag_mode != 0 && m.p1 >= 2 && m.p1 < 2 + DIAG_GLINK_CHANS) {
++			if (g_diag_ev_logs < 48) {
+ 				g_diag_ev_logs++;
+ 				LOG("t=%u ms: diag RX_INTENT_REQ lcid=%u sz=%u", g_ms, m.p1, m.p2);
+ 			}
+@@ -1089,7 +1120,7 @@
+ 	case CMD_SIGNALS:
+ 		rx_advance(8);
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-		if (g_diag_on && m.cmd == CMD_SIGNALS && g_diag_ev_logs < 24) {
++		if (g_diag_mode != 0 && m.cmd == CMD_SIGNALS && g_diag_ev_logs < 48) {
+ 			g_diag_ev_logs++;
+ 			LOG("t=%u ms: glink SIGNALS ch=%u sigs=%08x", g_ms, m.p1, m.p2);
+ 		}
+@@ -1114,13 +1145,13 @@
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 		{
+ 			int dk = -1;
+-			for (unsigned k = 0; g_diag_on && k < 3; k++) {
++			for (unsigned k = 0; g_diag_mode != 0 && k < DIAG_GLINK_CHANS; k++) {
+ 				if (g_diag_remote[k] && m.p1 == g_diag_rcid[k]) {
+ 					dk = (int)k;
+ 					break;
+ 				}
+ 			}
+-			if (dk < 0 && g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
++			if (dk < 0 && g_diag_mode != 0 && m.p1 != g_rcid && g_diag_ev_logs < 48) {
+ 				uint8_t b[8] = {};
+ 				rx_peek(16, b, MIN(hdr[0], 8u));
+ 				g_diag_ev_logs++;
+@@ -1128,7 +1159,8 @@
+ 				    g_ms, m.p1, hdr[0], hdr[1], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+ 			}
+ 			if (dk >= 0) {
+-				if (g_diag_ev_logs < 24) {
++				g_diag_glink_rx++;
++				if (g_diag_ev_logs < 48) {
+ 					uint8_t b[8] = {};
+ 					rx_peek(16, b, MIN(hdr[0], 8u));
+ 					g_diag_ev_logs++;
+@@ -1233,14 +1265,14 @@
+ 		LOG("t=%u ms: IPCRTR open both ways, %u intents sent", ms, OUR_INTENTS);
+ 	}
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-	if (g_diag_on && chan_up() && !g_diag_sent) {
++	if (diag_glink_open_on() && chan_up() && !g_diag_sent) {
+ 		g_diag_sent = true;
+-		for (unsigned k = 0; k < 3; k++) {
++		for (unsigned k = 0; k < DIAG_GLINK_CHANS; k++) {
+ 			diag_open_one(k);
+ 		}
+-		LOG("t=%u ms: diag: sent OPEN for DIAG_CNTL/DIAG/DIAG_CMD", ms);
+-	}
+-	for (unsigned k = 0; g_diag_on && k < 3; k++) {
++		LOG("t=%u ms: diag: sent OPEN for DIAG_CNTL/DIAG/DIAG_CMD/DIAG_2/DIAG_2_CMD", ms);
++	}
++	for (unsigned k = 0; g_diag_mode != 0 && k < DIAG_GLINK_CHANS; k++) {
+ 		if (g_diag_remote[k] && g_diag_acked[k] && !g_diag_intents[k]) {
+ 			diag_adv_intents(k, 4, OUR_INTENT_SIZE);
+ 			g_diag_intents[k] = true;
+@@ -1277,6 +1309,11 @@
+ 	LOG("glink: rx %u msgs, tx %u, chan %s, modem intents %u, txq %u drops %u; qrtr node %x hello %u, %u services, %u RESUME_TX",
+ 	    g_rx_msgs, g_tx_msgs, chan_up() ? "UP" : "down", g_ri_count, g_txq_tail - g_txq_head, g_txq_drops,
+ 	    q_modem_node, q_hello_rx, q_srv_count, q_resumes);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	LOG("diag: mode=%u qrtr(cntl=%u data=%u dci=%u cmd=%u tx=%u) glink_rx=%u feat=%x cmd_srv=%u:%x",
++	    g_diag_mode, g_diag_cntl_rx, g_diag_data_rx, g_diag_dci_rx, g_diag_cmd_rx, g_diag_tx,
++	    g_diag_glink_rx, g_diag_features, g_diag_cmd_node, g_diag_cmd_port);
++#endif
+ 	svc_summary();
+ 	for (unsigned i = 0; i < q_srv_count; i++) {
+ 		LOG("  service %x:%x node %u port %x %s", q_srv[i].svc, q_srv[i].inst, q_srv[i].node, q_srv[i].port, svc_name(q_srv[i].svc));
+@@ -1297,6 +1334,24 @@
+ #define PORT_PDM            0x4001
+ #define PORT_TFTP           0x4002
+ #define PORT_RMTFS          0x4003
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++#define QRTR_TYPE_NEW_LOOKUP 10
++#define QMI_SVC_DIAG        0x1001u             /* 4097: linux-msm/diag peripheral-qrtr.c */
++#define PORT_DIAG_CNTL      0x4010u
++#define PORT_DIAG_DATA      0x4011u
++#define PORT_DIAG_DCI       0x4012u
++#define PORT_DIAG_CMD       0x4013u
++#define DIAG_CNTL_CMD_REGISTER     1u
++#define DIAG_CNTL_CMD_DIAG_MODE    3u
++#define DIAG_CNTL_CMD_FEATURE_MASK 8u
++#define DIAG_CNTL_CMD_LOG_MASK     9u
++#define DIAG_CNTL_CMD_EVENT_MASK   10u
++#define DIAG_CNTL_CMD_MSG_MASK     11u
++#define DIAG_CNTL_CMD_NUM_PRESETS  12u
++#define DIAG_CNTL_CMD_BUFFERING_TX 17u
++#define DIAG_CNTL_CMD_DEREGISTER   27u
++#define DIAG_CNTL_CMD_DIAG_ID      33u
++#endif
+ #define PORT_SESS           0x4100
+ #define QMI_REQ             0
+ #define QMI_RESP            2
+@@ -6559,6 +6614,152 @@
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static void
++diag_cntl_send(uint32_t dst_node, uint32_t dst_port, const void *pkt, uint32_t len)
++{
++	qrtr_send(QRTR_TYPE_DATA, PORT_DIAG_CNTL, dst_node, dst_port, pkt, len);
++	g_diag_tx++;
++}
++
++static void
++diag_cntl_send_mode_and_buf(uint32_t dst_node, uint32_t dst_port)
++{
++	struct {
++		uint32_t cmd, len, version, sleep_vote, real_time, use_nrt;
++		uint32_t commit_thr, sleep_thr, sleep_time, drain_ms, stale_ms;
++	} __attribute__((packed)) dm = {
++		DIAG_CNTL_CMD_DIAG_MODE, 36, 1, 1, 1, 0, 0, 0, 0, 0, 0
++	};
++	struct {
++		uint32_t cmd, len, version;
++		uint8_t stream_id, tx_mode;
++	} __attribute__((packed)) bm = {
++		DIAG_CNTL_CMD_BUFFERING_TX, 6, 1, 0, 0
++	};
++	diag_cntl_send(dst_node, dst_port, &dm, sizeof(dm));
++	diag_cntl_send(dst_node, dst_port, &bm, sizeof(bm));
++}
++
++static void
++diag_cntl_send_disabled_masks(uint32_t dst_node, uint32_t dst_port)
++{
++	/* status=1 is DIAG_CTRL_MASK_ALL_DISABLED in linux-msm/diag router/masks.h */
++	struct {
++		uint32_t cmd, len;
++		uint8_t stream_id, status, msg_mode;
++		uint16_t ssid_first, ssid_last;
++		uint32_t mask_len;
++	} __attribute__((packed)) mm = {
++		DIAG_CNTL_CMD_MSG_MASK, 11, 1, 1, 0, 0, 0, 0
++	};
++	struct {
++		uint32_t cmd, len;
++		uint8_t stream_id, status, equip_id;
++		uint32_t last_item, mask_len;
++	} __attribute__((packed)) lm = {
++		DIAG_CNTL_CMD_LOG_MASK, 11, 1, 1, 0, 0, 0
++	};
++	struct {
++		uint32_t cmd, len;
++		uint8_t stream_id, status, event_config;
++		uint32_t mask_len;
++	} __attribute__((packed)) em = {
++		DIAG_CNTL_CMD_EVENT_MASK, 7, 1, 1, 0, 0
++	};
++	diag_cntl_send(dst_node, dst_port, &mm, sizeof(mm));
++	diag_cntl_send(dst_node, dst_port, &lm, sizeof(lm));
++	diag_cntl_send(dst_node, dst_port, &em, sizeof(em));
++}
++
++static uint32_t
++diag_cntl_assign_id(const char *name)
++{
++	for (unsigned i = 0; i < g_diag_id_count; i++) {
++		if (strcmp(g_diag_id_names[i], name) == 0) {
++			return g_diag_id_vals[i];
++		}
++	}
++	uint32_t id = ++g_diag_next_id;
++	if (g_diag_id_count < 8) {
++		strlcpy(g_diag_id_names[g_diag_id_count], name, sizeof(g_diag_id_names[0]));
++		g_diag_id_vals[g_diag_id_count] = id;
++		g_diag_id_count++;
++	}
++	return id;
++}
++
++static void
++diag_cntl_rx(uint32_t src_node, uint32_t src_port, const uint8_t *data, uint32_t len)
++{
++	uint32_t off = 0;
++	g_diag_cntl_node = src_node;
++	g_diag_cntl_port = src_port;
++	g_diag_cntl_rx++;
++	while (off + 8u <= len) {
++		uint32_t cmd, plen;
++		memcpy(&cmd, data + off, 4);
++		memcpy(&plen, data + off + 4, 4);
++		if (plen > len - off - 8u) {
++			LOG("t=%u ms: diag cntl trunc cmd=%u plen=%u rem=%u", g_ms, cmd, plen, len - off - 8u);
++			break;
++		}
++		const uint8_t *p = data + off + 8u;
++		if (g_diag_ev_logs < 48) {
++			g_diag_ev_logs++;
++			LOG("t=%u ms: diag cntl RX cmd=%u plen=%u from %u:%x", g_ms, cmd, plen, src_node, src_port);
++		}
++		if (cmd == DIAG_CNTL_CMD_FEATURE_MASK && plen >= 8u) {
++			uint32_t mlen, rmask = 0;
++			memcpy(&mlen, p, 4);
++			if (mlen > 0 && 4u + MIN(mlen, 4u) <= plen) {
++				memcpy(&rmask, p + 4, MIN(mlen, 4u));
++			}
++			uint32_t local = (1u << 0) | (1u << 1) | (1u << 6) | (1u << 13) | (1u << 15) | (1u << 19);
++			if (g_diag_cmd_port != 0) {
++				local |= (1u << 4);
++			}
++			g_diag_features = rmask & local;
++			struct { uint32_t cmd, len, mask_len, mask; } __attribute__((packed)) fm = {
++				DIAG_CNTL_CMD_FEATURE_MASK, 8, 4, g_diag_features
++			};
++			diag_cntl_send(src_node, src_port, &fm, sizeof(fm));
++			if (g_diag_mode == 2) {
++				diag_cntl_send_disabled_masks(src_node, src_port);
++			}
++			diag_cntl_send_mode_and_buf(src_node, src_port);
++			LOG("t=%u ms: diag cntl FEATURE remote=%x reply=%x", g_ms, rmask, g_diag_features);
++		} else if (cmd == DIAG_CNTL_CMD_DIAG_ID && plen >= 8u) {
++			uint32_t ver, noff = 8u;
++			memcpy(&ver, p, 4);
++			if ((g_diag_features & (1u << 19)) && ver >= 2u && plen >= 12u) {
++				uint32_t flen;
++				memcpy(&flen, p + 8, 4);
++				if (flen <= plen - 12u) {
++					noff = 12u + flen;
++				}
++			}
++			char pname[32] = {};
++			if (noff < plen) {
++				uint32_t cp = MIN(plen - noff, (uint32_t)(sizeof(pname) - 1));
++				memcpy(pname, p + noff, cp);
++			}
++			uint32_t id = diag_cntl_assign_id(pname);
++			struct { uint32_t cmd, len, version, diag_id; char name[32]; } __attribute__((packed)) resp = {};
++			uint32_t nlen = (uint32_t)strlen(pname) + 1u;
++			resp.cmd = DIAG_CNTL_CMD_DIAG_ID;
++			resp.version = 1u;
++			resp.diag_id = id;
++			memcpy(resp.name, pname, nlen);
++			resp.len = 8u + nlen;
++			diag_cntl_send(src_node, src_port, &resp, 16u + nlen);
++			LOG("t=%u ms: diag cntl DIAG_ID v%u '%s' -> %u", g_ms, ver, pname, id);
++		}
++		off += 8u + plen;
++	}
++}
++#endif
++
+ static void
+ svc_announce(void)
+ {
+@@ -6572,6 +6773,22 @@
+ 		qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
+ 	}
+ 	LOG("t=%u ms: announced pd-mapper 0x40, tftp 0x1000, rmtfs 0x0e", g_ms);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (diag_qrtr_on()) {
++		static const uint32_t dsvc[][3] = {
++			{ QMI_SVC_DIAG, 0, PORT_DIAG_CNTL }, /* DIAG_INSTANCE_CNTL = 0 */
++			{ QMI_SVC_DIAG, 2, PORT_DIAG_DATA }, /* DIAG_INSTANCE_DATA = 2 */
++			{ QMI_SVC_DIAG, 4, PORT_DIAG_DCI },  /* DIAG_INSTANCE_DCI  = 4 */
++		};
++		for (unsigned i = 0; i < 3; i++) {
++			struct qrtr_ctrl c = { QRTR_TYPE_NEW_SERVER, dsvc[i][0], dsvc[i][1], QRTR_NODE_APPS, dsvc[i][2] };
++			qrtr_send(QRTR_TYPE_NEW_SERVER, QRTR_PORT_CTRL, q_modem_node, QRTR_PORT_CTRL, &c, sizeof(c));
++		}
++		struct qrtr_ctrl lk = { QRTR_TYPE_NEW_LOOKUP, QMI_SVC_DIAG, 1, 0, 0 }; /* DIAG_INSTANCE_CMD = 1 */
++		qrtr_send(QRTR_TYPE_NEW_LOOKUP, PORT_DIAG_CMD, q_modem_node, QRTR_PORT_CTRL, &lk, sizeof(lk));
++		LOG("t=%u ms: announced diag 0x1001 (CNTL=0 DATA=2 DCI=4) + lookup CMD=1", g_ms);
++	}
++#endif
+ }
+ 
+ static bool
+@@ -6587,6 +6804,35 @@
+ 		wlfw_rx(data, len);
+ 		return true;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (diag_qrtr_on()) {
++		if (dst_port == PORT_DIAG_CNTL) {
++			diag_cntl_rx(src_node, src_port, data, len);
++			return true;
++		}
++		if (dst_port == PORT_DIAG_DATA) {
++			g_diag_data_rx++;
++			if (g_diag_data_rx <= 4) {
++				LOG("t=%u ms: diag DATA RX len=%u from %u:%x", g_ms, len, src_node, src_port);
++			}
++			return true;
++		}
++		if (dst_port == PORT_DIAG_DCI) {
++			g_diag_dci_rx++;
++			if (g_diag_dci_rx <= 4) {
++				LOG("t=%u ms: diag DCI RX len=%u from %u:%x", g_ms, len, src_node, src_port);
++			}
++			return true;
++		}
++		if (dst_port == PORT_DIAG_CMD) {
++			g_diag_cmd_rx++;
++			if (g_diag_cmd_rx <= 4) {
++				LOG("t=%u ms: diag CMD RX len=%u from %u:%x", g_ms, len, src_node, src_port);
++			}
++			return true;
++		}
++	}
++#endif
+ 	if (dst_port >= PORT_SESS && dst_port < PORT_SESS + 0x10000) {
+ 		return tftp_session(dst_port, data, len);
+ 	}
+@@ -6645,10 +6891,13 @@
+ 			glink_poll(part, ms);
+ 			radio_poll(ms);
+ 		}
+-		if (glink && (ms == 3000 || ms == 20000)) {
++		if (glink && (ms == 3000 || ms == 15000 || ms == 20000 || ms == 30000 || ms == 60000)) {
++			LOG("t=%u ms: watch heartbeat", ms);
+ 			glink_summary();                /* early, before the iOS UI covers the console */
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+-			smmu_log_gfsr(g_smmu_regs, ms == 3000 ? "t3s" : "t20s");
++			if (ms == 3000 || ms == 20000) {
++				smmu_log_gfsr(g_smmu_regs, ms == 3000 ? "t3s" : "t20s");
++			}
+ 			x00td_log_flush_now();
+ #endif
+ 		}
+@@ -6932,13 +7181,13 @@
+ 	{
+ 		uint32_t d = 0;
+ 		(void)PE_parse_boot_argn("x00td_diag", &d, sizeof(d));
+-		g_diag_on = (d != 0);
++		g_diag_mode = d;
+ 	}
+ 	if (wifi_enabled()) {
+ 		x00td_wifi_net_init();
+ 	}
+-	LOG("x00td handoff: SMEM ver=%u wifi=%d diag=%d (anoc2_smmu, GLINK irq bit %u)",
+-	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), g_diag_on, GLINK_IRQ_BIT);
++	LOG("x00td handoff: SMEM ver=%u wifi=%d diag=%u (anoc2_smmu, GLINK irq bit %u)",
++	    *(volatile uint32_t *)(smem + 64 + 7 * 4) >> 16, wifi_enabled(), g_diag_mode, GLINK_IRQ_BIT);
+ 	struct smem_part_hdr *part = smem_partition(0, 1);
+ 	if (part == NULL) {
+ 		LOG("x00td handoff: no SMEM apps<->modem partition");

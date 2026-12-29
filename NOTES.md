@@ -4940,11 +4940,22 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       - Upstream `oosexgang/hakios-xnu-kernel` (`drivers/net/hakios.net.c` + `drivers/wifi/hakios.wlan.cpp`) revealed the exact gaps:
         1. `x00td_wifi_net.c` lacked `SIOCGIFMEDIA32`/`SIOCGIFMEDIA64` returning `IFM_IEEE80211 | IFM_AUTO` (how `IO80211.framework` identifies Wi-Fi interfaces!), plus `IFNET_INIT_NX_NOAUTO`, `ifnet_attach(ifp, NULL)` + `ifnet_set_lladdr()`, `bpfattach`/`bpf_tap_*`, and `ifnet_event()`.
         2. `HakiosWLAN.cpp` needed `IONetworkController -> IOEthernetController -> IO80211Controller` attached under the DT `"wlan"` node with `local-mac-address` set (avoids 5 s/bundle `MobileGestalt` stall).
-- **Next / Current (`0227`)**:
-  - `bsd/dev/x00td_wifi_net.c`, `iokit/Kernel/arm/HakiosWLAN.cpp`, and `iokit/Kernel/arm/TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`):
-    - Add `IFM_IEEE80211` `SIOCGIFMEDIA32`/`64`, `IFNET_INIT_NX_NOAUTO`, `bpfattach`/`bpf_tap_*`, `ifnet_event()`, `SIOCSIFADDR`/`SIOCSIFFLAGS`/`SIOCGIFDEVMTU`/`SIOCSIFMTU`, and non-`configd` ioctl tracing.
-    - Upgrade `HakiosWLAN.cpp` to `IONetworkController -> IOEthernetController -> IO80211Controller` under DT `"wlan"` + `local-mac-address`.
-    - In `TopazModem.cpp` (`x00td_diag=1`): send 4 `CMD_INTENT` + `CMD_SIGNALS` (`0xC0000000` = `NATIVE_DSR_SIG | NATIVE_CTS_SIG`) immediately on `OPEN_ACK` for `lcid 2..4`, and log DIAG `INTENT`/`RX_INTENT_REQ`/`SIGNALS`/non-`IPCRTR` `RX` events.
-  - Test Settings → Wi-Fi toggle, scan list, WPA2-PSK join, DHCP, Safari, and verify whether `diag` survives past `t=13.2 s`.
+  - **Hardware test (`0227`, `f8bcc25`, CI `52506907771` `success` in ~21m) — SETTINGS WI-FI LIST WORKING!**:
+    - **`x00td_diag=1` (`dumps/xnu_boot51_0227_wifi_full.txt`, `wpos=0x45366`)**:
+      - Sending `CMD_INTENT` + `CMD_SIGNALS` (`0xC0000000`) on `lcid 2..4` immediately on `OPEN_ACK` (before remote `CMD_OPEN`) caused modem `FATAL` at `t=133 ms` (`14 ms` later, reason `(none)`, `tx_t=320 tx_h=728`) — `WLAN`/`en0` never started.
+    - **`x00td_diag=0` (`dumps/xnu_boot52_0227_nodiag_full.txt`, `wpos=0x4f762`)**:
+      - `HakiosWLAN: published IONetworkController/IO80211Controller/HakiosWLAN for en0 (under wlan)`
+      - `HakiosWLAN: user client type 0 requested (using ioctl path)`
+      - `x00td-wifi: wifid GET 254/27/207 -> 0`, `SET 10 -> 0`, `GET 11 -> 0` (19 real APs!)
+      - **User saw the live Wi-Fi network list in iOS 16 Settings**; tapping a network returned "Unable to join network" (`wpa: crypto self-test: key unwrap ok, pbkdf2 ok`, `x00td-wifi: join done -> 60 (result=9)`, `ETIMEDOUT`) because the modem had already crashed at `t=13235 ms` with `dog_hb.c:266:Task starvation: diag, ping: 4`.
+    - **Root cause found (`omamobile` PR #1441 for ASUS Zenfone 5 `x00qd` / `SDM636` + `linux-msm/diag/router/peripheral-qrtr.c`)**:
+      - On `SDM636` (`WCN3990` inside MPSS `4080000.remoteproc`), the modem's `diag` task expects a host Qualcomm DIAG router on **QRTR service `4097` (`0x1001`)** (`CNTL=0`, `DATA=2`, `DCI=4`, lookup `CMD=1`) implementing `DIAG_CNTL_CMD_FEATURE_MASK` (`8`), `DIAG_MODE` (`3`), `BUFFERING_TX_MODE` (`17`), and `DIAG_ID` (`33`).
+      - `0227` also hit the `said++ < 400` log cap in `x00td_wifi_net.c` before `SET 20`. (`0xc02c6938` confirmed identical to `SIOCGIFMEDIA64` under `#pragma pack(4)`.)
+- **Next / Current (`0228`)**:
+  - `bsd/dev/x00td_wifi_net.c`: always log `SET 19/20/22` and non-secret `join req cipher/keylen/ssidlen/any_bssid`.
+  - `iokit/Kernel/arm/TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`):
+    - Add `x00td_diag=0..5` modes: `0`=off, `1`=QRTR `0x1001` (`CNTL=0, DATA=2, DCI=4` + `NEW_LOOKUP CMD=1`) with `DIAG_CNTL` responder (`FEATURE_MASK`, `DIAG_MODE`, `BUFFERING_TX_MODE`, `DIAG_ID`), `2`=QRTR `0x1001` + `ALL_DISABLED` masks, `3`=GLINK 5-chan (`DIAG_CNTL`, `DIAG`, `DIAG_CMD`, `DIAG_2`, `DIAG_2_CMD`) + intents only, `4`=GLINK 5-chan + `DTR/RTS` signals only, `5`=QRTR `0x1001` + GLINK 5-chan `OPEN` (wait for remote `CMD_OPEN`).
+    - Log `watch heartbeat` + `glink_summary()` + `diag` counters at `t=3s/15s/20s/30s/60s` and log unexpected QRTR control types.
+  - Test `0228` on device: verify `MPSS` stays alive past `t=13.2 s` (`t=30 s+`/`60 s+`), then verify WPA2-PSK join → DHCP → Safari.
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

@@ -1535,6 +1535,18 @@ python3 tools/check_patch.py "$P227" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:0xC0000000u'
 echo "ok   0227 adds IFM_IEEE80211 media, IONetworkController hierarchy, and DIAG intents/signals"
 
+echo "== X00TD-QRTR-DIAG-MODES: QRTR DIAG 0x1001 server + x00td_diag=0..5 + join log (0228) =="
+P228="xnu/patches/0228-x00td-qrtr-diag-modes-and-wifi-log.patch"
+python3 tools/check_patch.py "$P228" -q \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:join req cipher=' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:QMI_SVC_DIAG' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:QRTR_TYPE_NEW_LOOKUP' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:DIAG_CNTL_CMD_FEATURE_MASK' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:DIAG_CNTL_CMD_DIAG_ID' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:DIAG_GLINK_CHANS' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:watch heartbeat'
+echo "ok   0228 adds QRTR DIAG 0x1001 responder, x00td_diag=0..5 modes, and always-on join/power logs"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then
