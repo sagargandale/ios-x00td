@@ -1469,6 +1469,15 @@ python3 tools/check_patch.py "$P220" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:x00td_modem_handoff_thread'
 echo "ok   0220 fixes RMB wait and wires TopazModem WCN3990 handoff (x00tdwifi=5)"
 
+echo "== X00TD-WIFI-SMEM: cached SMEM heap lookup and GLINK diagnostics (0221) =="
+P221="xnu/patches/0221-x00td-smem-cached-and-glink-diag.patch"
+python3 tools/check_patch.py "$P221" -q \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smem_part_cacheline' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smem_dump_part' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:glink desc before:' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:FATAL apps<->modem'
+echo "ok   0221 walks cached SMEM heap and logs GLINK/crash diagnostics"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

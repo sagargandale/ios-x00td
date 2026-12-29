@@ -4866,5 +4866,15 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - `meta auth status=2`: trivial 1-line poll bug in `0219` (loop exited on `st != 0` instead of `st == want || st < 0`, seeing stale `2` from MBA boot).
 - **Next / Unfinished (`0220`)**:
   - Fix `xw_rmb_wait(rmb, want, ms)` in `SweetBusy.cpp` (`st == 0 || (st > 0 && st != want)`), export cached `x00td_fat16_stat`/`x00td_fat16_read_range`, and wire `X00TD` overrides into `TopazModem.cpp` (`x00td_modem_handoff()`, `x00tdwifi=5`, optional `wifi=1` for `CE`+`HTC`+`WMI` passive scan).
-  - Later: `IO80211` / `ifnet` integration, power-button lock reliability + real panel sleep.
+  - **Hardware test (`0220`, `972efef`, CI `52461056426` `success` on `macos-15-intel`)**:
+    - **`x00tdwifi=4` (`dumps/xnu_boot41_wifi4_full.txt`) — FULL `MPSS` AUTHENTICATION PASSED**: `meta auth status=3 (want=3)`, all `.bNN` segments loaded (`cum=0x74c472d`), **`MPSS AUTH_COMPLETE status=4 (want=4)`**!
+    - **`x00tdwifi=5 wifi=1` (`dumps/xnu_boot42_wifi5_scan_full.txt`) — `MODEM READY` IN `115 ms`**:
+      - `TopazModem: t=48 ms: modem SMP2P item 435 up (v1, 1 entries)`
+      - `TopazModem: t=115 ms: slave-kernel 00000006 READY HANDOVER` → `modem is up (MODEM READY)`!
+      - `glink: desc made by the modem, our TX FIFO 16384 bytes` — **but `smem_get(part, 480)` (`modem RX FIFO`) returned `NULL`**, `rx 0 msgs, tx 1`, and modem hit `00000007 FATAL` at `t=33265 ms` (`reason: (none)` in global).
+      - Root cause candidate: `SDM636` `glink_smem_native_xprt` allocates `FIFO_1 (480)` with `SMEM_ITEM_CACHED_FLAG` (cached heap growing downward from `p->size` to `p->free_cached`), which `TopazModem.cpp`'s `smem_get()` did not walk!
+- **Next / Unfinished (`0221`)**:
+  - Walk the `SMEM` cached heap in `smem_get()` (matching Linux `qcom_smem_get_private()`), dump `apps<->modem` + `global` items & `g_desc[0..7]` on start and `FATAL`, and check `ITEM_MSS_CRASH=421` in both partitions.
+  - Note: `drivers/wifi/hakios/hakios.wlan.cpp` + `hakios.apple80211.c` already provide the hardware-independent `en0` / `IO80211Controller` / `wifid` glue for the follow-up Settings/Safari patch once `0221` gets `WCN3990` scanning cleanly.
+  - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

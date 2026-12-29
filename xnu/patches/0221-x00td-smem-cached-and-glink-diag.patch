@@ -1,0 +1,186 @@
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -280,6 +280,71 @@
+ 	return NULL;
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++static uint32_t
++smem_part_cacheline(struct smem_part_hdr *p)
++{
++	struct smem_pt *pt = (struct smem_pt *)(smem + SMEM_SIZE - 0x1000);
++	struct smem_pt_entry *e = (struct smem_pt_entry *)(pt + 1);
++	if (p == NULL || memcmp(pt->magic, "$TOC", 4) != 0 || pt->num_entries > 64) {
++		return 64u;
++	}
++	uint64_t off = (uint64_t)((uint8_t *)p - smem);
++	for (uint32_t i = 0; i < pt->num_entries; i++) {
++		if (e[i].offset == off && e[i].cacheline != 0) {
++			return e[i].cacheline;
++		}
++	}
++	return 64u;
++}
++
++static void
++smem_dump_part(struct smem_part_hdr *p, const char *tag)
++{
++	if (p == NULL || memcmp(p->magic, "$PRT", 4) != 0 || p->size > SMEM_SIZE ||
++	    p->free_uncached > p->size || p->free_cached > p->size) {
++		LOG("SMEM dump %s: invalid part %p", tag, p);
++		return;
++	}
++	uint32_t cl = smem_part_cacheline(p);
++	uint32_t cl_hdr = (uint32_t)((sizeof(struct smem_priv_entry) + cl - 1u) & ~(cl - 1u));
++	LOG("SMEM dump %s: size=%#x unc=%#x cac=%#x cl=%u (cl_hdr=%u)",
++	    tag, p->size, p->free_uncached, p->free_cached, cl, cl_hdr);
++	uint8_t *e = (uint8_t *)p + sizeof(*p);
++	uint8_t *end = (uint8_t *)p + p->free_uncached;
++	unsigned n = 0;
++	while (e + sizeof(struct smem_priv_entry) <= end && n < 32) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
++		if (h->canary != 0xA5A5) {
++			LOG("  unc[%u] BAD canary=%#x at off=%#lx", n, h->canary, (unsigned long)(e - (uint8_t *)p));
++			break;
++		}
++		LOG("  unc[%u] item=%u sz=%#x ph=%u pd=%u", n, h->item, h->size, h->pad_hdr, h->pad_data);
++		if (h->size == 0 || sizeof(*h) + h->pad_hdr + h->size > (size_t)(end - e)) {
++			break;
++		}
++		e += sizeof(*h) + h->pad_hdr + h->size;
++		n++;
++	}
++	uint8_t *cend = (uint8_t *)p + p->free_cached;
++	uint8_t *ce = (uint8_t *)p + p->size - cl_hdr;
++	unsigned cn = 0;
++	while (ce > cend && cn < 32) {
++		struct smem_priv_entry *h = (struct smem_priv_entry *)ce;
++		if (h->canary != 0xA5A5) {
++			LOG("  cac[%u] BAD canary=%#x at off=%#lx", cn, h->canary, (unsigned long)(ce - (uint8_t *)p));
++			break;
++		}
++		LOG("  cac[%u] item=%u sz=%#x ph=%u pd=%u", cn, h->item, h->size, h->pad_hdr, h->pad_data);
++		if (h->size == 0 || (size_t)(ce - cend) < (size_t)h->size + cl_hdr) {
++			break;
++		}
++		ce -= h->size + cl_hdr;
++		cn++;
++	}
++}
++#endif
++
+ static void *
+ smem_get(struct smem_part_hdr *p, uint16_t item, uint32_t *size)
+ {
+@@ -293,7 +358,7 @@
+ 	while (e + sizeof(struct smem_priv_entry) <= end) {
+ 		struct smem_priv_entry *h = (struct smem_priv_entry *)e;
+ 		if (h->canary != 0xA5A5) {
+-			return NULL;
++			break;
+ 		}
+ 		if (h->item == item) {
+ 			if (size != NULL) {
+@@ -301,8 +366,38 @@
+ 			}
+ 			return e + sizeof(*h) + h->pad_hdr;
+ 		}
++		if (h->size == 0 || sizeof(*h) + h->pad_hdr + h->size > (size_t)(end - e)) {
++			break;
++		}
+ 		e += sizeof(*h) + h->pad_hdr + h->size;
+ 	}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	/* Also walk the cached heap (grows downward from p->size to p->free_cached) */
++	if (p->size <= SMEM_SIZE && p->free_cached <= p->size && p->free_cached >= p->free_uncached) {
++		uint32_t cl = smem_part_cacheline(p);
++		uint32_t cl_hdr = (uint32_t)((sizeof(struct smem_priv_entry) + cl - 1u) & ~(cl - 1u));
++		if (p->size >= cl_hdr) {
++			uint8_t *cend = (uint8_t *)p + p->free_cached;
++			uint8_t *ce = (uint8_t *)p + p->size - cl_hdr;
++			while (ce > cend) {
++				struct smem_priv_entry *h = (struct smem_priv_entry *)ce;
++				if (h->canary != 0xA5A5) {
++					break;
++				}
++				if (h->item == item) {
++					if (size != NULL) {
++						*size = h->size - h->pad_data;
++					}
++					return ce - h->size;
++				}
++				if (h->size == 0 || (size_t)(ce - cend) < (size_t)h->size + cl_hdr) {
++					break;
++				}
++				ce -= h->size + cl_hdr;
++			}
++		}
++	}
++#endif
+ 	return NULL;
+ }
+ 
+@@ -962,8 +1057,14 @@
+ static bool
+ glink_start(struct smem_part_hdr *part)
+ {
+-	bool existed = smem_get(part, SMEM_GLINK_DESC, NULL) != NULL;
+-
++	uint32_t d_sz = 0, tx_sz = 0, rx_sz = 0;
++	bool existed = smem_get(part, SMEM_GLINK_DESC, &d_sz) != NULL;
++	bool tx_ex = smem_get(part, SMEM_GLINK_FIFO_TX, &tx_sz) != NULL;
++	bool rx_ex = smem_get(part, SMEM_GLINK_FIFO_RX, &rx_sz) != NULL;
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	LOG("glink pre: 478=%d(%u) 479=%d(%u) 480=%d(%u)", existed, d_sz, tx_ex, tx_sz, rx_ex, rx_sz);
++	smem_dump_part(part, "apps<->modem");
++#endif
+ 	g_desc = (volatile uint32_t *)smem_alloc(part, SMEM_GLINK_DESC, 32);
+ 	g_tx = (uint8_t *)smem_alloc(part, SMEM_GLINK_FIFO_TX, GLINK_TX_SIZE);
+ 	if (g_desc == NULL || g_tx == NULL) {
+@@ -971,10 +1072,19 @@
+ 		return false;
+ 	}
+ 	LOG("glink: desc %s, our TX FIFO %u bytes", existed ? "made by the modem" : "ours", GLINK_TX_SIZE);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	LOG("glink desc before: %u %u %u %u %u %u %u %u",
++	    g_desc[0], g_desc[1], g_desc[2], g_desc[3],
++	    g_desc[4], g_desc[5], g_desc[6], g_desc[7]);
++#endif
+ 	g_desc[2] = 0;                              /* rx tail */
+ 	g_desc[1] = 0;                              /* tx head */
+ 	mb();
+ 	send_cmd(CMD_VERSION, 1, g_features);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	LOG("glink desc after CMD_VERSION: %u %u %u %u",
++	    g_desc[0], g_desc[1], g_desc[2], g_desc[3]);
++#endif
+ 	return true;
+ }
+ 
+@@ -1019,6 +1129,12 @@
+ static void
+ glink_summary(void)
+ {
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++	if (g_desc != NULL) {
++		LOG("glink desc: tx_t=%u tx_h=%u rx_t=%u rx_h=%u rx_len=%u",
++		    g_desc[0], g_desc[1], g_desc[2], g_desc[3], g_rx_len);
++	}
++#endif
+ 	LOG("glink: rx %u msgs, tx %u, chan %s, modem intents %u, txq %u drops %u; qrtr node %x hello %u, %u services, %u RESUME_TX",
+ 	    g_rx_msgs, g_tx_msgs, chan_up() ? "UP" : "down", g_ri_count, g_txq_tail - g_txq_head, g_txq_drops,
+ 	    q_modem_node, q_hello_rx, q_srv_count, q_resumes);
+@@ -6135,6 +6251,13 @@
+ 			if (sk_last & 1) {
+ 				uint32_t sz = 0;
+ 				const char *why = (const char *)smem_get(smem_partition(SMEM_GLOBAL_HOST, SMEM_GLOBAL_HOST), ITEM_MSS_CRASH, &sz);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++				if (why == NULL) {
++					why = (const char *)smem_get(part, ITEM_MSS_CRASH, &sz);
++				}
++				smem_dump_part(part, "FATAL apps<->modem");
++				smem_dump_part(smem_partition(SMEM_GLOBAL_HOST, SMEM_GLOBAL_HOST), "FATAL global");
++#endif
+ 				char buf[128] = {};
+ 				if (why != NULL) {
+ 					memcpy(buf, why, MIN(sz, (uint32_t)sizeof(buf) - 1));
