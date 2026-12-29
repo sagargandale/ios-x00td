@@ -1524,6 +1524,17 @@ python3 tools/check_patch.py "$P226" -q \
 	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:smmu_log_gfsr'
 echo "ok   0226 adds multi-mode anoc2_smmu setup, per-write tracing, and aggre2_noc"
 
+echo "== X00TD-WIFI-MEDIA-WLAN-DIAG: IFM_IEEE80211 + IONetworkController + DIAG signals (0227) =="
+P227="xnu/patches/0227-x00td-wifi-media-wlan-diag.patch"
+python3 tools/check_patch.py "$P227" -q \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:IFM_IEEE80211' \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:SIOCGIFMEDIA64' \
+	--added-contains 'bsd/dev/x00td_wifi_net.c:IFNET_INIT_NX_NOAUTO' \
+	--added-contains 'iokit/Kernel/arm/HakiosWLAN.cpp:class IONetworkController' \
+	--added-contains 'iokit/Kernel/arm/HakiosWLAN.cpp:local-mac-address' \
+	--added-contains 'iokit/Kernel/arm/TopazModem.cpp:0xC0000000u'
+echo "ok   0227 adds IFM_IEEE80211 media, IONetworkController hierarchy, and DIAG intents/signals"
+
 # Optional deep check: if a patched XNU source tree is provided, the three
 # patches must also apply to it as-is (git apply --check).
 if [ -n "${XNU_SRC:-}" ]; then

@@ -4927,9 +4927,24 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
       - `qcom,sdm630-smmu-v2` caps `anoc2_smmu` (`ncb=21`) to `7` CBs (`bypass_cbndx=6`, not `CB4`).
       - `qcom,icnss@18800000` sets `qcom,smmu-s1-bypass`; `qcom_smmu_cfg_probe()` probes `S2CR_TYPE_BYPASS` (`0x000100FF`) first and only falls back to minimal `CB6` (`SCTLR=0`, `CBAR=0x00010000`) if firmware turns `BYPASS` into `FAULT`.
       - `arm,smmu-anoc2@16c0000` references `smmu_aggr2_noc_clk` (`<&rpmcc 89>` = `RPM_SMD_AGGR2_NOC_CLK`, `"aggr"` id `2`, key `"Enab"=1`).
-- **Next / Current (`0226`)**:
-  - Single-build multi-mode `anoc2_smmu` patch (`x00td_smmu=1..6`, `x00td_smmu_cb=N`, `x00td_smmu_sync=N`, optional `x00td_aggr2=1`) with per-write `x00td_log_flush_now()` tracing and `GFSR/GFSYNR0/GFSYNR1/GFAR` logging on `ce_pre`/`ce_post`/`t=3s`.
-  - Default `x00td_smmu=1`: probe `S2CR_TYPE_BYPASS` (`0x000100FF`) first, falling back to minimal `CB6` (`SCTLR=0`, `CBAR=0x10000`). Pre-pack boot images for modes `1` (+ `aggr2`), `2` (`CB6` direct), `3` (`sCR0 CLIENTPD=1`), `4` (`sCR0 USFCFG=0`), `5` (full `CB4` write trace), `6` (read-only `CB6`/`GR1` probe), and `off`.
-  - Verify `ce: [6]`/`[6b]`/`[7] first RX`, `HTC`, `WMI`, passive scan, `en0` in Settings → Wi-Fi, and whether `x00td_diag=1` prevents `dog_hb` starvation past `t=13.3 s`.
+  - **Hardware test (`0226`, `7fab3a9`, CI `52497421415` `success` in ~15m) — `anoc2_smmu` + `WCN3990` + `SCAN` + `en0` ALL WORKING!**:
+    - **`smmu1-bypass` (`dumps/xnu_boot49_0226_smmu1_full.txt`, `wpos=0x3f7e3`)**:
+      - `smmu: bypass_quirk (S2CR=000200ff), falling back to CB6 minimal` → `CBAR=00010000 SCTLR=00000000 S2CR=00000006 SMR=80011a00 -> OK`, `GFSR=00000000` everywhere.
+      - `t=2631 ms: HTC READY`, `t=2644 ms: WMI READY`, `t=2645 ms: HTT VERSION_CONF 3.71`, `wlan: radio ready`.
+      - `HakiosWLAN: published IO80211Controller/HakiosWLAN for en0`, `x00td-wifi: attached en0 (02:54:4f:**:**:**)`.
+      - **`t=7265 ms: scan 1 done (event 2): 13 networks, 14 beacons/probe responses`**.
+      - Zero `HakiosWLAN: user client` and zero `x00td-wifi:` ioctls; Settings Wi-Fi button did not turn on.
+      - Modem still hit `dog_hb.c:266:Task starvation: diag, ping: 4` at `t=13166 ms` (`OPEN_ACK` received on `DIAG_CNTL`/`DIAG`/`DIAG_CMD`, but modem never sent its own `CMD_OPEN`, so intents/signals were never sent).
+    - **`sweetiolog=wifid,configd,Preferences` (`dumps/xnu_boot50_0226_iolog_full.txt`, `wpos=0x40498`, `20 networks`!)**:
+      - `configd`, `Preferences`, and `wifid` all saw `en0` / `IO80211InterfaceRole="Infrastructure"`; `wifid` also matched `IONetworkController` and `wlan`.
+      - Upstream `oosexgang/hakios-xnu-kernel` (`drivers/net/hakios.net.c` + `drivers/wifi/hakios.wlan.cpp`) revealed the exact gaps:
+        1. `x00td_wifi_net.c` lacked `SIOCGIFMEDIA32`/`SIOCGIFMEDIA64` returning `IFM_IEEE80211 | IFM_AUTO` (how `IO80211.framework` identifies Wi-Fi interfaces!), plus `IFNET_INIT_NX_NOAUTO`, `ifnet_attach(ifp, NULL)` + `ifnet_set_lladdr()`, `bpfattach`/`bpf_tap_*`, and `ifnet_event()`.
+        2. `HakiosWLAN.cpp` needed `IONetworkController -> IOEthernetController -> IO80211Controller` attached under the DT `"wlan"` node with `local-mac-address` set (avoids 5 s/bundle `MobileGestalt` stall).
+- **Next / Current (`0227`)**:
+  - `bsd/dev/x00td_wifi_net.c`, `iokit/Kernel/arm/HakiosWLAN.cpp`, and `iokit/Kernel/arm/TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`):
+    - Add `IFM_IEEE80211` `SIOCGIFMEDIA32`/`64`, `IFNET_INIT_NX_NOAUTO`, `bpfattach`/`bpf_tap_*`, `ifnet_event()`, `SIOCSIFADDR`/`SIOCSIFFLAGS`/`SIOCGIFDEVMTU`/`SIOCSIFMTU`, and non-`configd` ioctl tracing.
+    - Upgrade `HakiosWLAN.cpp` to `IONetworkController -> IOEthernetController -> IO80211Controller` under DT `"wlan"` + `local-mac-address`.
+    - In `TopazModem.cpp` (`x00td_diag=1`): send 4 `CMD_INTENT` + `CMD_SIGNALS` (`0xC0000000` = `NATIVE_DSR_SIG | NATIVE_CTS_SIG`) immediately on `OPEN_ACK` for `lcid 2..4`, and log DIAG `INTENT`/`RX_INTENT_REQ`/`SIGNALS`/non-`IPCRTR` `RX` events.
+  - Test Settings → Wi-Fi toggle, scan list, WPA2-PSK join, DHCP, Safari, and verify whether `diag` survives past `t=13.2 s`.
   - Later: power-button lock reliability + real panel sleep.
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

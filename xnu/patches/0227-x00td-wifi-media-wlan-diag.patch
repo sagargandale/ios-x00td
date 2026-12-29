@@ -1,0 +1,419 @@
+--- a/bsd/dev/x00td_wifi_net.c
++++ b/bsd/dev/x00td_wifi_net.c
+@@ -11,10 +11,12 @@
+ #include <kern/locks.h>
+ #include <kern/thread.h>
+ #include <libkern/libkern.h>
++#include <net/bpf.h>
+ #include <net/ethernet.h>
+ #include <net/if.h>
+ #include <net/if_dl.h>
+ #include <net/if_ether.h>
++#include <net/if_media.h>
+ #include <net/if_types.h>
+ #include <net/kpi_interface.h>
+ #include <net/net_kev.h>
+@@ -261,24 +263,23 @@
+ static void
+ post_dl_link(bool up)
+ {
+-	struct kev_msg msg;
+-	struct net_event_data ev;
++	_Alignas(struct kern_event_msg) char message[sizeof(struct kern_event_msg) + sizeof(struct net_event_data)];
++	struct kern_event_msg *header = (struct kern_event_msg *)message;
++	struct net_event_data *about = (struct net_event_data *)(header + 1);
+ 
+ 	if (g_ifp == NULL) {
+ 		return;
+ 	}
+-	bzero(&msg, sizeof(msg));
+-	bzero(&ev, sizeof(ev));
+-	ev.if_family = IFNET_FAMILY_ETHERNET;
+-	ev.if_unit = 0;
+-	strlcpy(ev.if_name, "en", sizeof(ev.if_name));
+-	msg.vendor_code = KEV_VENDOR_APPLE;
+-	msg.kev_class = KEV_NETWORK_CLASS;
+-	msg.kev_subclass = KEV_DL_SUBCLASS;
+-	msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+-	msg.dv[0].data_length = sizeof(ev);
+-	msg.dv[0].data_ptr = &ev;
+-	kev_post_msg(&msg);
++	bzero(message, sizeof(message));
++	header->total_size = sizeof(message);
++	header->vendor_code = KEV_VENDOR_APPLE;
++	header->kev_class = KEV_NETWORK_CLASS;
++	header->kev_subclass = KEV_DL_SUBCLASS;
++	header->event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
++	about->if_family = ifnet_family(g_ifp);
++	about->if_unit = ifnet_unit(g_ifp);
++	strlcpy(about->if_name, ifnet_name(g_ifp), IFNAMSIZ);
++	ifnet_event(g_ifp, header);
+ }
+ 
+ static int
+@@ -581,7 +582,7 @@
+ }
+ 
+ static errno_t
+-x00td_wlan_output(ifnet_t ifp __unused, mbuf_t m)
++x00td_wlan_output(ifnet_t ifp, mbuf_t m)
+ {
+ 	uint8_t buf[1514];
+ 	size_t len;
+@@ -591,8 +592,18 @@
+ 	}
+ 	len = mbuf_pkthdr_len(m);
+ 	if (len >= 14 && len <= sizeof(buf)) {
+-		if (mbuf_copydata(m, 0, len, buf) == 0) {
+-			(void)topaz_wlan_transmit(buf, len);
++		bool up;
++		lck_mtx_lock(&w_lck);
++		up = g_linked;
++		lck_mtx_unlock(&w_lck);
++		if (up) {
++			bpf_tap_out(ifp, DLT_EN10MB, m, NULL, 0);
++			if (mbuf_copydata(m, 0, len, buf) == 0) {
++				(void)topaz_wlan_transmit(buf, len);
++			}
++			ifnet_stat_increment_out(ifp, 1, (uint32_t)len, 0);
++		} else {
++			ifnet_stat_increment_out(ifp, 0, 0, 1);
+ 		}
+ 	}
+ 	mbuf_freem(m);
+@@ -602,6 +613,60 @@
+ static errno_t
+ x00td_wlan_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
+ {
++	static unsigned raw_said;
++	const int media[] = { IFM_IEEE80211 | IFM_AUTO };
++	struct ifreq *ifr = (struct ifreq *)data;
++	struct ifmediareq *mr = (struct ifmediareq *)data;
++
++	if (raw_said < 80) {
++		char who[32] = "?";
++		proc_selfname(who, sizeof(who));
++		if (strcmp(who, "configd") != 0 && cmd != SIOCGA80211 && cmd != SIOCSA80211) {
++			raw_said++;
++			printf("x00td-wifi: en0 ioctl %#lx by %s\n", cmd, who);
++		}
++	}
++	switch (cmd) {
++	case SIOCSIFADDR:
++		(void)ifnet_set_flags(ifp, IFF_UP, IFF_UP);
++		return 0;
++	case SIOCSIFFLAGS:
++		(void)ifnet_set_flags(ifp, (ifnet_flags(ifp) & IFF_UP) ? IFF_RUNNING : 0, IFF_RUNNING);
++		return 0;
++	case SIOCGIFMEDIA32:
++	case SIOCGIFMEDIA64: {
++		/* IO80211.framework enumerates interfaces whose media is IFM_IEEE80211. */
++		user_addr_t list = (cmd == SIOCGIFMEDIA64) ?
++		    ((struct ifmediareq64 *)mr)->ifmu_ulist :
++		    CAST_USER_ADDR_T(((struct ifmediareq32 *)mr)->ifmu_ulist);
++		bool up;
++		int err = 0;
++		lck_mtx_lock(&w_lck);
++		up = g_linked;
++		lck_mtx_unlock(&w_lck);
++		mr->ifm_active = mr->ifm_current = media[0];
++		mr->ifm_mask = 0;
++		mr->ifm_status = IFM_AVALID | (up ? IFM_ACTIVE : 0);
++		if (list != USER_ADDR_NULL && mr->ifm_count > 0) {
++			err = copyout(media, list, sizeof(media));
++		}
++		mr->ifm_count = 1;
++		return err;
++	}
++	case SIOCGIFDEVMTU:
++		ifr->ifr_devmtu.ifdm_current = ifnet_mtu(ifp);
++		ifr->ifr_devmtu.ifdm_max = ETHERMTU;
++		ifr->ifr_devmtu.ifdm_min = IF_MINMTU;
++		return 0;
++	case SIOCSIFMTU:
++		return (ifr->ifr_mtu > ETHERMTU || ifr->ifr_mtu < IF_MINMTU) ?
++		    EINVAL : ifnet_set_mtu(ifp, ifr->ifr_mtu);
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		break;
++	}
+ 	if (cmd == SIOCGA80211 || cmd == SIOCSA80211) {
+ 		static unsigned said;
+ 		struct apple80211req *req = (struct apple80211req *)data;
+@@ -616,12 +681,6 @@
+ 		}
+ 		return err;
+ 	}
+-	if (cmd == SIOCSIFFLAGS) {
+-		return 0;
+-	}
+-	if (cmd == SIOCADDMULTI || cmd == SIOCDELMULTI) {
+-		return 0;
+-	}
+ 	return ether_ioctl(ifp, (u_int32_t)cmd, data);
+ }
+ 
+@@ -641,13 +700,15 @@
+ 		mbuf_freem(m);
+ 		return;
+ 	}
+-	mbuf_pkthdr_setlen(m, length);
++	char *hdr = mbuf_data(m);
+ 	mbuf_pkthdr_setrcvif(m, g_ifp);
+-	mbuf_pkthdr_setheader(m, mbuf_data(m));
+-	mbuf_adj(m, ETHER_HDR_LEN);
++	mbuf_pkthdr_setheader(m, hdr);
++	mbuf_pkthdr_adjustlen(m, -ETHER_HDR_LEN);
++	mbuf_setdata(m, hdr + ETHER_HDR_LEN, length - ETHER_HDR_LEN);
++	bpf_tap_in(g_ifp, DLT_EN10MB, m, hdr, ETHER_HDR_LEN);
+ 	bzero(&st, sizeof(st));
+ 	st.packets_in = 1;
+-	st.bytes_in = length;
++	st.bytes_in = (uint32_t)length;
+ 	(void)ifnet_input(g_ifp, m, &st);
+ }
+ 
+@@ -778,9 +839,12 @@
+ 	g_attached = true;
+ 	topaz_wlan_address(mac);
+ 	bzero(&init, sizeof(init));
++	static const char uniqueid[] = "x00td-en0";
+ 	init.ver = IFNET_INIT_CURRENT_VERSION;
+ 	init.len = sizeof(init);
+-	init.flags = IFNET_INIT_LEGACY;
++	init.flags = IFNET_INIT_LEGACY | IFNET_INIT_NX_NOAUTO;
++	init.uniqueid = uniqueid;
++	init.uniqueid_len = (uint32_t)(sizeof(uniqueid) - 1);
+ 	init.name = "en";
+ 	init.unit = 0;
+ 	init.family = IFNET_FAMILY_ETHERNET;
+@@ -799,27 +863,21 @@
+ 		printf("x00td-wifi: ifnet_allocate_extended failed: %d\n", err);
+ 		return;
+ 	}
+-	(void)ifnet_set_mtu(g_ifp, 1500);
+-	(void)ifnet_set_addrlen(g_ifp, 6);
++	(void)ifnet_set_capabilities_enabled(g_ifp, 0, -1);
++	(void)ifnet_set_addrlen(g_ifp, ETHER_ADDR_LEN);
++	(void)ifnet_set_baudrate(g_ifp, 100000000ULL);
++	(void)ifnet_set_mtu(g_ifp, ETHERMTU);
++	(void)ifnet_set_flags(g_ifp, IFF_BROADCAST | IFF_MULTICAST | IFF_SIMPLEX, 0xffff);
+ 	(void)ifnet_set_hdrlen(g_ifp, ETHER_HDR_LEN);
+-	(void)ifnet_set_baudrate(g_ifp, 100000000ULL);
+-	(void)ifnet_set_lladdr(g_ifp, mac, 6);
+-	(void)ifnet_set_flags(g_ifp, IFF_UP | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST,
+-	    IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST);
+-	struct sockaddr_dl sdl;
+-	bzero(&sdl, sizeof(sdl));
+-	sdl.sdl_len = sizeof(sdl);
+-	sdl.sdl_family = AF_LINK;
+-	sdl.sdl_type = IFT_ETHER;
+-	sdl.sdl_nlen = 3;
+-	memcpy(sdl.sdl_data, "en0", 3);
+-	sdl.sdl_alen = 6;
+-	memcpy(sdl.sdl_data + 3, mac, 6);
+-	if ((err = ifnet_attach(g_ifp, &sdl)) != 0) {
++	(void)ifnet_set_offload(g_ifp, 0);
++	if ((err = ifnet_attach(g_ifp, NULL)) != 0) {
+ 		printf("x00td-wifi: ifnet_attach en0 failed: %d\n", err);
++		ifnet_release(g_ifp);
+ 		g_ifp = NULL;
+ 		return;
+ 	}
++	(void)ifnet_set_lladdr(g_ifp, mac, ETHER_ADDR_LEN);
++	bpfattach(g_ifp, DLT_EN10MB, ETHER_HDR_LEN);
+ 	topaz_wlan_rx_hook = x00td_wlan_rx;
+ 	topaz_wlan_link_hook = x00td_wlan_link;
+ 	if (kernel_thread_start(x00td_wlan_worker, NULL, &th) == KERN_SUCCESS) {
+--- a/iokit/Kernel/arm/HakiosWLAN.cpp
++++ b/iokit/Kernel/arm/HakiosWLAN.cpp
+@@ -1,11 +1,13 @@
+ /*
+- * X00TD / HakiosWLAN: IOKit registry objects by which iOS finds en0 as Wi-Fi.
+- * Adapted from drivers/wifi/hakios/hakios.wlan.cpp (HakiOS, MIT).
++ * X00TD / HakiosWLAN: IOKit registry objects by which Darwin finds en0 as Wi-Fi.
++ * Adapted from oosexgang/hakios-xnu-kernel drivers/wifi/hakios.wlan.cpp (APSL 2.0).
+  *
+- * Publishes an IO80211Controller under the platform and an IONetworkInterface
+- * subclass (HakiosWLAN) below it with IO80211InterfaceRole="Infrastructure" and
+- * no user client so IO80211.framework falls back cleanly to SIOC{G,S}A80211
+- * ioctls handled by bsd/dev/x00td_wifi_net.c.
++ * - IONetworkController -> IOEthernetController -> IO80211Controller under the DT
++ *   "wlan" node (platform fallback), with local-mac-address set on "wlan" so
++ *   MobileGestalt doesn't stall 5 s per bundle waiting for a controller.
++ * - HakiosWLAN (IONetworkInterface) below it with IO80211InterfaceRole="Infrastructure"
++ *   and no user client so IO80211.framework falls back to SIOC{G,S}A80211 ioctls
++ *   handled by bsd/dev/x00td_wifi_net.c.
+  */
+ #include <pexpert/arm64/board_config.h>
+ 
+@@ -20,12 +22,26 @@
+ 
+ extern "C" void HakiosWLANStart(const char *interface, const uint8_t *address);
+ 
+-class IO80211Controller : public IOService
++class IONetworkController : public IOService
++{
++	OSDeclareDefaultStructors(IONetworkController);
++};
++
++OSDefineMetaClassAndStructors(IONetworkController, IOService);
++
++class IOEthernetController : public IONetworkController
++{
++	OSDeclareDefaultStructors(IOEthernetController);
++};
++
++OSDefineMetaClassAndStructors(IOEthernetController, IONetworkController);
++
++class IO80211Controller : public IOEthernetController
+ {
+ 	OSDeclareDefaultStructors(IO80211Controller);
+ };
+ 
+-OSDefineMetaClassAndStructors(IO80211Controller, IOService);
++OSDefineMetaClassAndStructors(IO80211Controller, IOEthernetController);
+ 
+ class IONetworkInterface : public IOService
+ {
+@@ -81,6 +97,8 @@
+ HakiosWLANStart(const char *interface, const uint8_t *address)
+ {
+ 	IOService *platform = IOService::getPlatform();
++	OSDictionary *match = IOService::nameMatching("wlan");
++	IOService *node = match != NULL ? IOService::copyMatchingService(match) : NULL;
+ 	IO80211Controller *controller = OSTypeAlloc(IO80211Controller);
+ 	HakiosWLAN *wlan = OSTypeAlloc(HakiosWLAN);
+ 	OSData *mac;
+@@ -90,16 +108,25 @@
+ 	    !controller->init() || !wlan->init()) {
+ 		OSSafeReleaseNULL(controller);
+ 		OSSafeReleaseNULL(wlan);
++		OSSafeReleaseNULL(node);
++		OSSafeReleaseNULL(match);
+ 		IOLog("HakiosWLAN: cannot create services\n");
+ 		return;
+ 	}
+ 	if ((mac = OSData::withBytes(address, 6)) != NULL) {
+ 		controller->setProperty("IOMACAddress", mac);
++		if (node != NULL) {
++			node->setProperty("local-mac-address", mac);
++		}
+ 		mac->release();
+ 	}
+ 	controller->setProperty("IOBuiltin", true);
+-	if ((controller = (IO80211Controller *)publish(controller, platform,
+-	    "HakiosWLANController")) == NULL) {
++	OSSafeReleaseNULL(match);
++	IOService *parent = (node != NULL) ? node : platform;
++	bool under_wlan = (node != NULL);
++	controller = (IO80211Controller *)publish(controller, parent, "HakiosWLANController");
++	OSSafeReleaseNULL(node);
++	if (controller == NULL) {
+ 		wlan->release();
+ 		IOLog("HakiosWLAN: controller failed to start\n");
+ 		return;
+@@ -123,7 +150,8 @@
+ 		IOLog("HakiosWLAN: interface service failed to start\n");
+ 	} else {
+ 		wlan->release();
+-		IOLog("HakiosWLAN: published IO80211Controller/HakiosWLAN for %s\n", interface);
++		IOLog("HakiosWLAN: published IONetworkController/IO80211Controller/HakiosWLAN for %s (under %s)\n",
++		    interface, under_wlan ? "wlan" : "platform");
+ 	}
+ 	controller->release();
+ }
+--- a/iokit/Kernel/arm/TopazModem.cpp
++++ b/iokit/Kernel/arm/TopazModem.cpp
+@@ -598,7 +598,8 @@
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ static const char *const k_diag_names[3] = { "DIAG_CNTL", "DIAG", "DIAG_CMD" };
+ static bool g_diag_on, g_diag_sent, g_diag_acked[3], g_diag_remote[3], g_diag_intents[3];
+-static uint32_t g_diag_rcid[3];
++static uint32_t g_diag_rcid[3], g_diag_ev_logs;
++static bool g_diag_sigs[3];
+ #endif
+ static struct { uint32_t id, size; bool used; } g_ri[256];
+ static unsigned g_ri_count;
+@@ -1001,8 +1002,18 @@
+ 		}
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
+-			g_diag_acked[m.p1 - 2] = true;
+-			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u", g_ms, k_diag_names[m.p1 - 2], m.p1);
++			unsigned k = (unsigned)(m.p1 - 2);
++			g_diag_acked[k] = true;
++			if (!g_diag_intents[k]) {
++				diag_adv_intents(k, 4, OUR_INTENT_SIZE);
++				g_diag_intents[k] = true;
++			}
++			if (!g_diag_sigs[k]) {
++				/* qcom_glink_native.c: NATIVE_DSR_SIG (BIT 31) | NATIVE_CTS_SIG (BIT 30) */
++				send_cmd(CMD_SIGNALS, m.p1, 0xC0000000u);
++				g_diag_sigs[k] = true;
++			}
++			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u -> 4 intents + DTR/RTS", g_ms, k_diag_names[k], m.p1);
+ 		}
+ #endif
+ 		break;
+@@ -1028,6 +1039,12 @@
+ 				g_ri[g_ri_count].used = false;
+ 				g_ri_count++;
+ 			}
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++			if (g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
++				g_diag_ev_logs++;
++				LOG("t=%u ms: glink INTENT ch=%u id=%u sz=%u", g_ms, m.p1, pair[1], pair[0]);
++			}
++#endif
+ 		}
+ 		rx_advance(n);
+ 		g_intent_req_sent = false;
+@@ -1050,6 +1067,10 @@
+ 		rx_advance(8);
+ #if defined(ARM64_BOARD_CONFIG_X00TD)
+ 		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
++			if (g_diag_ev_logs < 24) {
++				g_diag_ev_logs++;
++				LOG("t=%u ms: diag RX_INTENT_REQ lcid=%u sz=%u", g_ms, m.p1, m.p2);
++			}
+ 			diag_adv_intents(m.p1 - 2, 1, MAX(m.p2, OUR_INTENT_SIZE));
+ 			send_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 1);
+ 			break;
+@@ -1067,6 +1088,12 @@
+ 	case CMD_CLOSE_ACK:
+ 	case CMD_SIGNALS:
+ 		rx_advance(8);
++#if defined(ARM64_BOARD_CONFIG_X00TD)
++		if (g_diag_on && m.cmd == CMD_SIGNALS && g_diag_ev_logs < 24) {
++			g_diag_ev_logs++;
++			LOG("t=%u ms: glink SIGNALS ch=%u sigs=%08x", g_ms, m.p1, m.p2);
++		}
++#endif
+ 		break;
+ 	case CMD_READ_NOTIF:
+ 		rx_advance(8);
+@@ -1093,7 +1120,21 @@
+ 					break;
+ 				}
+ 			}
++			if (dk < 0 && g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
++				uint8_t b[8] = {};
++				rx_peek(16, b, MIN(hdr[0], 8u));
++				g_diag_ev_logs++;
++				LOG("t=%u ms: glink RX rcid=%u len=%u left=%u [%02x %02x %02x %02x %02x %02x %02x %02x]",
++				    g_ms, m.p1, hdr[0], hdr[1], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++			}
+ 			if (dk >= 0) {
++				if (g_diag_ev_logs < 24) {
++					uint8_t b[8] = {};
++					rx_peek(16, b, MIN(hdr[0], 8u));
++					g_diag_ev_logs++;
++					LOG("t=%u ms: diag RX %s len=%u left=%u [%02x %02x %02x %02x %02x %02x %02x %02x]",
++					    g_ms, k_diag_names[dk], hdr[0], hdr[1], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
++				}
+ 				rx_advance(n);
+ 				if (hdr[1] == 0) {
+ 					if (g_features & 1) {

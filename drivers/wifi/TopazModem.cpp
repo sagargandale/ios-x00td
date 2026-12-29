@@ -598,7 +598,8 @@ static bool g_remote_open, g_open_sent, g_open_acked, g_intents_sent, g_intent_r
 #if defined(ARM64_BOARD_CONFIG_X00TD)
 static const char *const k_diag_names[3] = { "DIAG_CNTL", "DIAG", "DIAG_CMD" };
 static bool g_diag_on, g_diag_sent, g_diag_acked[3], g_diag_remote[3], g_diag_intents[3];
-static uint32_t g_diag_rcid[3];
+static uint32_t g_diag_rcid[3], g_diag_ev_logs;
+static bool g_diag_sigs[3];
 #endif
 static struct { uint32_t id, size; bool used; } g_ri[256];
 static unsigned g_ri_count;
@@ -1001,8 +1002,18 @@ rx_one(void)
 		}
 #if defined(ARM64_BOARD_CONFIG_X00TD)
 		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
-			g_diag_acked[m.p1 - 2] = true;
-			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u", g_ms, k_diag_names[m.p1 - 2], m.p1);
+			unsigned k = (unsigned)(m.p1 - 2);
+			g_diag_acked[k] = true;
+			if (!g_diag_intents[k]) {
+				diag_adv_intents(k, 4, OUR_INTENT_SIZE);
+				g_diag_intents[k] = true;
+			}
+			if (!g_diag_sigs[k]) {
+				/* qcom_glink_native.c: NATIVE_DSR_SIG (BIT 31) | NATIVE_CTS_SIG (BIT 30) */
+				send_cmd(CMD_SIGNALS, m.p1, 0xC0000000u);
+				g_diag_sigs[k] = true;
+			}
+			LOG("t=%u ms: diag chan %s OPEN_ACK lcid %u -> 4 intents + DTR/RTS", g_ms, k_diag_names[k], m.p1);
 		}
 #endif
 		break;
@@ -1028,6 +1039,12 @@ rx_one(void)
 				g_ri[g_ri_count].used = false;
 				g_ri_count++;
 			}
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+			if (g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
+				g_diag_ev_logs++;
+				LOG("t=%u ms: glink INTENT ch=%u id=%u sz=%u", g_ms, m.p1, pair[1], pair[0]);
+			}
+#endif
 		}
 		rx_advance(n);
 		g_intent_req_sent = false;
@@ -1050,6 +1067,10 @@ rx_one(void)
 		rx_advance(8);
 #if defined(ARM64_BOARD_CONFIG_X00TD)
 		if (g_diag_on && m.p1 >= 2 && m.p1 <= 4) {
+			if (g_diag_ev_logs < 24) {
+				g_diag_ev_logs++;
+				LOG("t=%u ms: diag RX_INTENT_REQ lcid=%u sz=%u", g_ms, m.p1, m.p2);
+			}
 			diag_adv_intents(m.p1 - 2, 1, MAX(m.p2, OUR_INTENT_SIZE));
 			send_cmd(CMD_RX_INTENT_REQ_ACK, m.p1, 1);
 			break;
@@ -1067,6 +1088,12 @@ rx_one(void)
 	case CMD_CLOSE_ACK:
 	case CMD_SIGNALS:
 		rx_advance(8);
+#if defined(ARM64_BOARD_CONFIG_X00TD)
+		if (g_diag_on && m.cmd == CMD_SIGNALS && g_diag_ev_logs < 24) {
+			g_diag_ev_logs++;
+			LOG("t=%u ms: glink SIGNALS ch=%u sigs=%08x", g_ms, m.p1, m.p2);
+		}
+#endif
 		break;
 	case CMD_READ_NOTIF:
 		rx_advance(8);
@@ -1093,7 +1120,21 @@ rx_one(void)
 					break;
 				}
 			}
+			if (dk < 0 && g_diag_on && m.p1 != g_rcid && g_diag_ev_logs < 24) {
+				uint8_t b[8] = {};
+				rx_peek(16, b, MIN(hdr[0], 8u));
+				g_diag_ev_logs++;
+				LOG("t=%u ms: glink RX rcid=%u len=%u left=%u [%02x %02x %02x %02x %02x %02x %02x %02x]",
+				    g_ms, m.p1, hdr[0], hdr[1], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+			}
 			if (dk >= 0) {
+				if (g_diag_ev_logs < 24) {
+					uint8_t b[8] = {};
+					rx_peek(16, b, MIN(hdr[0], 8u));
+					g_diag_ev_logs++;
+					LOG("t=%u ms: diag RX %s len=%u left=%u [%02x %02x %02x %02x %02x %02x %02x %02x]",
+					    g_ms, k_diag_names[dk], hdr[0], hdr[1], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+				}
 				rx_advance(n);
 				if (hdr[1] == 0) {
 					if (g_features & 1) {
