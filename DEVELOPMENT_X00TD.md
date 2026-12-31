@@ -88,14 +88,71 @@ For chronological bring-up history, see [NOTES.md](NOTES.md).
 ### E. X00TD-Specific `msm-4.4` / `sdm660` Facts
 - Modem GLINK DIAG channel names on `asus_sdm660` (`drivers/char/diag/diagfwd_rpmsg.c`) are `DIAG`, `DIAG_CNTL`, `DIAG_CMD`, `DIAG_2`, `DIAG_2_CMD` (not `DIAG_DCI`).
 - `SMEM` `apps<->modem` partition uses `GLINK irq bit 15` (not `12`), `anoc2_smmu` at `0x016C0000`.
+- `SMEM` `FIFO_1 (480)` (modem RX FIFO) is allocated from the **cached heap** (`SMEM_ITEM_CACHED_FLAG`, growing downward from `p->size` to `p->free_cached`); `TopazModem.cpp` must walk both uncached and cached heaps (`0221`).
+- Confirmed **RPM-SMD votes (`OK err=0`)**: `xo`, `qdss`, `pm660_l5`, `pm660_l6`, `pm660_l9`, `pm660_l19`, and `RF_CLK1_PIN` (`clka` `0x616b6c63` id `4`, key `pccb` `0x62636370` = `1`, `0222`). `anoc2_smmu` also references `smmu_aggr2_noc_clk` (`<&rpmcc 89>`, `"aggr"` id `2`, key `"Enab"=1`, optional `x00td_aggr2=1` in `0226`).
 - `X00TD` boot `rmtfs` opens `modemst1`, `modemst2`, `fsg`, `fsc` (and fails harmlessly on `modem_fsg_oem_1`/`2`); `tftp` serves `image/wlanmdsp.mbn` (`3857836 B`) and `image/bdwlan.bin` (`19152 B`).
 - `WLFW` runs `WLAN.HL.1.0.1.c2-00681-QCAHLSWMTPLZ-1`, `chip_id=140`, `family=4002`, `board_id=ff`.
+- `memshare` DT clients seen in `twrp_dmesg.txt`: `client_1` = GPS, `client_2` = FTM, `client_3` = DIAG (`memshare_DIAG`).
 
 ### F. Other Verified Hardware Pitfalls
-- **Display canvas / `rdar://45025538`**: `1125x2250` fills the `1080x2160` panel cleanly with no stretch, **but** iOS 16 UIKit has no `UIStatusBarVisualProvider` for `375x750 pt` (`1125x2250 @3x`), causing the red `rdar://45025538` status-bar text unless using `2436` height. `AppleCLCD::start()` (`0212`) syncs ADT `canvas-{width,height}` automatically to `sweetfb_w`/`sweetfb_h`.
+- **Touch (`0201`–`0208`)**: Synaptics DSX F12 sits at I2C **`0x70`** (not `0x20` like `whyred`), bit-banged on **`GPIO 14` (SDA) / `GPIO 15` (SCL)** in the **`NORTH`** TLMM tile (`GPIO 0..9` = SOUTH; `GPIO 10..15` = NORTH). Because `cdp->cpu_idle_latency` is `0`, `ml_delay_should_spin()` returns `FALSE` — busy-spin helpers (`bb_spin_us`, `pin_wait_high`) are required (`0208`) or every `delay(1)` sleeps for milliseconds. Edge unlock swipes require `y_hid > 2351` (`y_raw >= 2117`).
+- **Buttons / SPMI (`0215`–`0217`)**: Vol Up = `GPIO 44`, Vol Down = `GPIO 43` (SOUTH tile); Power = `KPDPWR_N`, battery, and RTC over `SPMI v3`. Raw `SPMI` arbiter/config reads at `0x0800f000`/`0x0800a000` panicked (`boot28`) before the `SPMI v3` fixes.
+- **Display canvas / `rdar://45025538`**: `1125x2250` fills the `1080x2160` panel cleanly with no stretch, **but** iOS 16 UIKit has no `UIStatusBarVisualProvider` for `375x750 pt` (`1125x2250 @3x`), causing red `rdar://45025538` text unless overridden (`UIStatusBarVisualProviderClassName = "_UIStatusBarVisualProvider_Split1125"` exists in iOS 16.7.16 `UIKitCore`) or using height `2436`. `AppleCLCD::start()` (`0212`) syncs ADT `canvas-{width,height}` automatically to `sweetfb_w`/`sweetfb_h`.
 - **`0213` multithreaded scaler**: 3 scaling threads contended with DSX bit-bang busy-spin on the 4 Gold cores and broke UI/touch. Reverted in `0214`.
+- **First boot after reflashing `userdata`**: paused ~3 min at `SpringBoard[27]` (`boot31`/`32`/`35`) until initial setup completed; subsequent boots settle to ~1m 40s–1m 52s.
 - **`boot53` Apple logo**: `SWEET FB: display off ignored (sweetfb_stayon)` appeared at `swap 3` during SpringBoard launch, leaving the boot logo on screen while the OS kept running (`+195 s`). Check power-button wake and deferred real sleep work (`sweetfb_stayon=0`).
 - **eMMC `HS200`**: `x00tdhs200=100` (~71 MiB/s) is proven stable; `192 MHz` hit `mount[3] exited 1` on `boot17` before the `0206` DLL reset/fallback and has not yet been re-tuned.
+
+---
+
+## 3B. Device Tree, Memory Map & Partition Map (`X00TD`)
+
+### Board & DTB Files
+- Tracked minimal board DTB for CI ABL matching: [resources/x00td_dtb.bin](resources/x00td_dtb.bin) (`8012 B`, `qcom,msm-id = <0x159>`, `qcom,board-id = <0x1000b>`).
+- Full live device DTB is **untracked** (kept out of git in `dumps/x00td_dtb_full.bin`, `365,368 B`, and `dumps/dt_base.tar`).
+
+### Reserved Memory & Key MMIO Map (from DT + verified boots)
+
+| Block / Region | Address / Size | Notes |
+| --- | --- | --- |
+| `SMEM` | `0x86000000` (`2 MiB`) | `apps<->modem` GLINK irq bit `15` (cached heap holds `FIFO_1 = 480`) |
+| `modem_fw_region` | `0x8ac00000` (`126 MiB` / `0x7e00000`) | `pil-q6v5-mss` (`4080000.qcom,mss`) |
+| `adsp_fw_region` | `0x92a00000` | `15700000.qcom,lpass` (audio DSP, future) |
+| `pil_mba_region` | `0x94800000` (`2 MiB` / `0x200000`) | `mba.mbn` (`238256 B`) |
+| `buffer_region` | `0x94a00000` | Reserved shared buffer region |
+| `splash_region` | `0x9d400000` | Continuous splash framebuffer (`1080x2160` 32-bit `a8r8g8b8`) |
+| `GCC` | `0x00100000` (`0x94000`) | Not `0x01800000` |
+| `PS_HOLD` / `IMEM` restart reason | `0x010ac000` / `0x146bf65c` | Write `0x77665500` + deassert `PS_HOLD` for warm reboot to bootloader |
+| `anoc2_smmu` | `0x016C0000` | `6` SMRs, `21` CBs capped to `7`; minimal `CB6` works (`GFSR=0`) |
+| `DWC3` (USB, future) | `0x0a800000` | Future `USB-ECM` target |
+| `SDCC1` (eMMC 5.1) | `0x0c0c4000` (GIC SPI `110`) | `ADMA2`, `100 MHz HS200` |
+| `perfcl_pll` / `apcs_rcgr` | `0x17816000` / `0x17811050` | Gold cluster clock (`L=73` -> `1401 MHz`, `L=91` -> `1747 MHz`) |
+| `WCN3990` / `icnss` | `0x18800000` | `ce0=+0x240000`, `rri=+0x24c004/+0x24c008`, shadow `+0x32000+4*ce`, `12` CE rings, SIDs `0x1a00`/`0x1a01` |
+| Other DT nodes (future) | `kgsl-3d0` / `a512_zap` / `venus` (`0xcce0000`) | Present in `x00td_dtb_full.bin` & `twrp_dmesg.txt` for GPU/video work |
+
+### eMMC Partition Map (`mmcblk0`)
+
+| Partition | Device | Notes |
+| --- | --- | --- |
+| `fsg` | `/dev/block/mmcblk0p11` | **Preserve** (modem calibration) |
+| `boot` | `/dev/block/mmcblk0p12` | Flashed with XNU shim image or `twrp-x00t.img` |
+| `system` | `/dev/block/mmcblk0p13` | Holds `SANTONIL` persistent boot log ring (`4 MiB`) |
+| `vendor` | `/dev/block/mmcblk0p14` | Unused by iOS |
+| `modem` | `/dev/block/mmcblk0p25` | Source of `mba.mbn` / `modem.mdt` / `wlanmdsp.mbn` / `bdwlan.bin` |
+| `logfs` / `logdump` | `p37` / `p53` | Stock Qualcomm log partitions |
+| `fsc` / `modemst1` / `modemst2` | `p42` / `p44` / `p45` | **Preserve** (EFS / IMEI / NV) |
+| `persist` | `/dev/block/mmcblk0p46` | **Preserve** (factory calibration) |
+| `recovery` | `/dev/block/mmcblk0p59` | Recovery partition |
+| `userdata` | `/dev/block/mmcblk0p66` | Holds `23000M` HFSX iOS rootfs (`24,222,088,704 B` raw partition) |
+
+### Upstream Reference Sources Used
+- `LineageOS/android_kernel_asus_sdm660` (`lineage-24.0`): `drivers/char/diag/{diagfwd_rpmsg.c,diagfwd_socket.c,diagfwd_cntl.c}`, `drivers/soc/qcom/{glink_ssr.c,memshare/}`.
+- `linux-msm/diag`: `router/{peripheral-qrtr.c,peripheral-rpmsg.c,diag_cntl.c,diag.h,masks.h}`.
+- `linux-msm/qrtr`: `lib/qrtr.c` (`qrtr_publish` / `qrtr_new_lookup` wire packing).
+- `omamobile/omamobile` PR #1441 & #1423 (`x00qd` ASUS Zenfone 5, sibling `SDM636` + `WCN3990`).
+- `oosexgang/hakios-xnu-kernel`: `drivers/net/hakios.net.c`, `drivers/wifi/hakios.wlan.cpp`, `docs/driver-review/wifi-stack.md`.
+- `MakrSas/topaz-woa`: `drivers/TopazModem/` (origin of `TopazModem.cpp`).
+- Linux mainline `arch/arm64/boot/dts/qcom/sdm630.dtsi`, `arm-smmu-qcom.c`, `clk-smd-rpm.c`, `qcom_glink_native.c`, `ath10k/{hw.c,ce.c,snoc.c,qmi.c}`.
 
 ---
 
