@@ -4951,11 +4951,20 @@ Target: `X00TD` (`msm-id <0x159>`, `board-id <0x1000b>`, 1080x2160 panel mapped 
     - **Root cause found (`omamobile` PR #1441 for ASUS Zenfone 5 `x00qd` / `SDM636` + `linux-msm/diag/router/peripheral-qrtr.c`)**:
       - On `SDM636` (`WCN3990` inside MPSS `4080000.remoteproc`), the modem's `diag` task expects a host Qualcomm DIAG router on **QRTR service `4097` (`0x1001`)** (`CNTL=0`, `DATA=2`, `DCI=4`, lookup `CMD=1`) implementing `DIAG_CNTL_CMD_FEATURE_MASK` (`8`), `DIAG_MODE` (`3`), `BUFFERING_TX_MODE` (`17`), and `DIAG_ID` (`33`).
       - `0227` also hit the `said++ < 400` log cap in `x00td_wifi_net.c` before `SET 20`. (`0xc02c6938` confirmed identical to `SIOCGIFMEDIA64` under `#pragma pack(4)`.)
-- **Next / Current (`0228`)**:
-  - `bsd/dev/x00td_wifi_net.c`: always log `SET 19/20/22` and non-secret `join req cipher/keylen/ssidlen/any_bssid`.
-  - `iokit/Kernel/arm/TopazModem.cpp` (mirrored to `drivers/wifi/TopazModem.cpp`):
-    - Add `x00td_diag=0..5` modes: `0`=off, `1`=QRTR `0x1001` (`CNTL=0, DATA=2, DCI=4` + `NEW_LOOKUP CMD=1`) with `DIAG_CNTL` responder (`FEATURE_MASK`, `DIAG_MODE`, `BUFFERING_TX_MODE`, `DIAG_ID`), `2`=QRTR `0x1001` + `ALL_DISABLED` masks, `3`=GLINK 5-chan (`DIAG_CNTL`, `DIAG`, `DIAG_CMD`, `DIAG_2`, `DIAG_2_CMD`) + intents only, `4`=GLINK 5-chan + `DTR/RTS` signals only, `5`=QRTR `0x1001` + GLINK 5-chan `OPEN` (wait for remote `CMD_OPEN`).
-    - Log `watch heartbeat` + `glink_summary()` + `diag` counters at `t=3s/15s/20s/30s/60s` and log unexpected QRTR control types.
-  - Test `0228` on device: verify `MPSS` stays alive past `t=13.2 s` (`t=30 s+`/`60 s+`), then verify WPA2-PSK join → DHCP → Safari.
-  - Later: power-button lock reliability + real panel sleep.
+- **Paused (`0228`, `aabd322`, CI `52521895411` `success` in `21m37s` + `1m57s`) — `dog_hb` `diag` STARVATION FIXED!**:
+  - **`x00td_diag=1` (`dumps/xnu_boot53_0228_diag1_full.txt`, `wpos=0x27208`)**:
+    - `t=99 ms: announced diag 0x1001 (CNTL=0 DATA=2 DCI=4) + lookup CMD=1`
+    - `t=220 ms: *** DIAG service 0x1001 up: inst 1 node 0 port 1c ***`
+    - `t=221 ms: *** DIAG service 0x1001 up: inst 3 node 0 port 1f ***`
+    - Modem sent `41` `DIAG_CNTL` packets (`cmd=8 plen=7`, `cmd=12 plen=1`, 39× `cmd=1`).
+    - **`MPSS` stayed alive at `t=3s`, `15s`, `20s`, `30s`, `60s`, and past `195 s` with ZERO modem crashes and `GFSR=00000000`!** (`dog_hb.c:266:Task starvation: diag` completely eliminated.)
+    - Open detail for `0229` if needed: `cmd=8` (`DIAG_CNTL_CMD_FEATURE_MASK`) arrived with `plen=7` (3-byte mask), so `0228`'s `plen >= 8u` check skipped replying (`tx=0`, `feat=0`); draining `0x1001` alone already prevented the crash. Fix to `plen >= 4u` if a reply is needed.
+    - Display observation: `boot53` hit `SWEET FB: display off ignored (sweetfb_stayon)` right after `SWEET FB: swap 3` during SpringBoard launch, leaving the Apple logo up while SpringBoard, backboardd, touch heartbeat, and `TopazModem` all stayed alive past `195 s`.
+    - `shim-boot-0228-diag1.img` was reflashed cleanly before pausing (user has not yet tested Wi-Fi join on this fresh boot).
+  - **Pause handoff**: Development paused per user request (`2026-12-31`). See [DEVELOPMENT_X00TD.md](DEVELOPMENT_X00TD.md) and [README.md](README.md) for the complete handoff guide, key findings, boot-args table, and build/flash/log-pull workflow.
+  - **Resume point**:
+    1. Test **Settings → Wi-Fi** join on the flashed `shim-boot-0228-diag1.img` (press Power once if it stalls on the Apple logo).
+    2. Pull the ring log via TWRP (`wpos` is `u32[5]` at byte offset `20` of `SANTONIL`) to inspect `join req cipher=...` / `join done -> ...`.
+    3. If needed, add `0229` (`plen >= 4u` for `DIAG_CNTL_CMD_FEATURE_MASK`) and iterate until WPA2-PSK join → DHCP → Safari work end-to-end.
+  - Later: power-button lock reliability + real panel sleep (`sweetfb_stayon=0`).
   - Later (paused by user): USB Networking (`USB-ECM`, DWC3 at `0x0a800000`), audio/sensors.

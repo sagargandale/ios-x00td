@@ -1,3 +1,32 @@
+# ios-x00td (fork of ios-whyred)
+
+> **Status (2026-12-31, paused on branch `x00td` at `aabd322` / `0228`):**
+> **Read [DEVELOPMENT_X00TD.md](DEVELOPMENT_X00TD.md) first** for the full X00TD developer handoff, important findings, boot-args table, build/flash/log-pull workflow, and exact resume point.
+
+## X00TD (`ASUS Zenfone Max Pro M1`, SDM636, WCN3990)
+
+This fork ports Apple's open-source XNU kernel (xnu-8796) and iOS 16 userland to the **ASUS Zenfone Max Pro M1 (`X00TD`, `SDM636`, `1080x2160` 18:9 panel)**.
+
+| Area | State |
+| --- | --- |
+| Boot & Storage | Working via `fastboot flash boot` (`fastboot boot` unsupported by X00TD ABL); eMMC `100 MHz HS200` ADMA2 (~71 MiB/s), `23000M` HFSX rootfs on `userdata` (~11 GB free) |
+| CPU | 4× Cortex-A73 Gold cores at `1401`–`1747 MHz` (`x00tdcpul=73` / `91`) |
+| Display & Touch | `1125x2250` canvas synced to `/arm-io/disp0` (`0212`), Synaptics DSX F12 touch (`0201`–`0208`) |
+| Buttons, Battery, RTC | Vol Up (`GPIO 44`), Vol Down (`GPIO 43`), Power (`KPDPWR_N`), live battery %, and RTC over `SPMI v3` (`0215`–`0217`). Lock/sleep reliability deferred. |
+| Wi-Fi (`WCN3990`) | **Scan & Settings list working** (`0226`–`0227`), **`MPSS` `dog_hb` `diag` crash fixed past `195 s`** via QRTR `0x1001` (`0228`, `boot53`). Live WPA2-PSK join / DHCP / Safari verification is the next step on resume. |
+
+### Quick Start for X00TD Developers
+- Handoff, findings & dead ends to avoid: [DEVELOPMENT_X00TD.md](DEVELOPMENT_X00TD.md)
+- Chronological engineering log: [NOTES.md](NOTES.md)
+- Agent/contributor rules: [AGENTS.md](AGENTS.md)
+- Recovery guide: [RECOVERY.md](RECOVERY.md)
+- Latest CI build: `52521895411` (`aabd322`, `0228`, `success`)
+- Patch series: `xnu/patches/0200-x00td-*.patch` through `xnu/patches/0228-x00td-qrtr-diag-modes-and-wifi-log.patch`
+
+---
+
+## Inherited `ios-whyred` Documentation
+
 # ios-whyred
 
 **Apple's iOS 16 running on a Redmi Note 5 / Note 5 Pro.**
